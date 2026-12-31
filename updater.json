@@ -1,0 +1,1 @@
+{"EncryptDMs":{"version":"1.0.0","build":"https://cdn.jsdelivr.net/gh/secretnarwhal/aliucord-plugins@refs/heads/builds/EncryptDMs.zip","buildCrc32":"C9781DB0","changelog":"# 1.0.0\n* Encrypt and decrypt text messages with a key per DM or channel","minimumDiscordVersion":126021,"minimumAliucordVersion":"2.9.1","minimumKotlinVersion":"1.5.21","minimumApiLevel":21}}
