@@ -1,0 +1,67 @@
+version = "1.0.0"
+description = "End-to-end encrypted DMs and group DMs. The keys never leave your devices."
+
+aliucord {
+    changelog.set(
+        """
+        # 1.0.0
+        * Secure chats in DMs and group DMs, compatible with PrivateCord
+        """.trimIndent(),
+    )
+    deploy.set(true)
+}
+
+interface Services {
+    @get:Inject
+    val archives: ArchiveOperations
+}
+
+val bouncyCastle: Configuration by configurations.creating
+
+// Everything in the dependencies becomes part of the plugin, and this is only a tenth of Bouncy Castle
+val cryptoJar by tasks.registering(Jar::class) {
+    archiveBaseName.set("bouncycastle-subset")
+    val archives = objects.newInstance<Services>().archives
+    from(bouncyCastle.elements.map { files -> files.map { archives.zipTree(it) } })
+    include(
+        listOf(
+            "asn1/*",
+            "asn1/x9/X9*",
+            "crypto/*",
+            "crypto/digests/*",
+            "crypto/generators/HKDFBytesGenerator*",
+            "crypto/generators/PKCS5S2ParametersGenerator*",
+            "crypto/macs/HMac.class",
+            "crypto/params/AsymmetricKeyParameter*",
+            "crypto/params/DH*Parameters*",
+            "crypto/params/DSA*Parameters*",
+            "crypto/params/HKDFParameters*",
+            "crypto/params/KeyParameter.class",
+            "crypto/params/ParametersWithIV*",
+            "crypto/util/DigestFactory*",
+            "math/*",
+            "math/ec/*",
+            "math/ec/endo/*",
+            "math/ec/rfc7748/X25519*",
+            "math/ec/rfc8032/Codec*",
+            "math/ec/rfc8032/Ed25519*",
+            "math/ec/rfc8032/Scalar*",
+            "math/ec/rfc8032/Wnaf*",
+            "math/field/*",
+            "math/raw/*",
+            "pqc/crypto/*",
+            "pqc/crypto/mlkem/*",
+            "pqc/crypto/util/SecretWithEncapsulationImpl*",
+            "util/*",
+            "util/encoders/*",
+            "util/io/*",
+        ).map { "org/bouncycastle/$it" },
+    )
+}
+
+dependencies {
+    bouncyCastle(rootProject.libs.bouncycastle)
+    implementation(files(cryptoJar))
+    // Has the parts of newer Kotlin versions that enums need
+    testRuntimeOnly(rootProject.libs.aliucord) { isTransitive = false }
+}
