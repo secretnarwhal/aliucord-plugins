@@ -73,7 +73,7 @@ class OutboxTest {
             // Also right between two steps of the exchange
             device.onSave = { if (count % 3 != 0) write(device, outbox) }
             device.onFetch = {
-                val messages = discord.fetch(dm, device.engine.getRecord(dm)?.cursor, 100)
+                val messages = discord.fetch(dm, device, device.engine.getRecord(dm)?.cursor, 100, null)
                 Promise<List<RawMessage>>(discord).also { result -> discord.wait(delayMs) { result.resolve(messages) } }
             }
             for (i in 0 until 400) discord.wait(i * 37L) { write(device, outbox) }

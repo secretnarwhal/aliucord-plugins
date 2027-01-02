@@ -11,6 +11,8 @@ import com.aliucord.Utils
 import com.aliucord.fragments.ConfirmDialog
 import com.aliucord.fragments.InputDialog
 import com.aliucord.utils.DimenUtils
+import com.github.secretnarwhal.securechats.menu.ButtonStyle
+import com.github.secretnarwhal.securechats.menu.Views
 import com.github.secretnarwhal.securechats.protocol.Engine
 import com.github.secretnarwhal.securechats.protocol.ProtocolException
 import com.github.secretnarwhal.securechats.protocol.QrProgress
@@ -37,10 +39,13 @@ class SettingsPage(private val chats: Chats, private val files: Files, private v
         super.onViewBound(view)
         setActionBarTitle("SecureChats")
         setPadding(DimenUtils.defaultPadding)
-        val views = Views(view.context, linearLayout, logger)
+        val views = Views(view.context, linearLayout)
 
         views.title("Secure chats")
-        views.body("Open a direct message or a group and use /secure to start a secure chat, compare codes or answer a warning.")
+        views.body(
+            "Open a direct message or a group and tap the shield at the top, or use /secure. There you can start a secure chat, " +
+                "let people in, compare codes or answer a warning.",
+        )
 
         views.title("Link previews")
         views.switch(
@@ -79,7 +84,7 @@ class SettingsPage(private val chats: Chats, private val files: Files, private v
         views.body("A file with all your keys, in case you lose your devices")
         views.button("Save backup") { askToSave() }
         views.button("Restore backup") { pickBackup() }
-        if (engine.hasLinkKey) views.button("Unlink devices", true) { askToUnlink() }
+        if (engine.hasLinkKey) views.button("Unlink devices", ButtonStyle.DANGER) { askToUnlink() }
     }
 
     private fun fail(text: String, error: Throwable) {

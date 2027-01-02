@@ -265,7 +265,15 @@ class Files(
             .with("size", content.bytes.size.toLong())
             .with("width", media?.width)
             .with("height", media?.height)
-        val label = getLabel(found.epoch, content.time, found.isOutdated, abs(time - content.time) > WRONG_TIME_MS)
+        val isWrongTime = abs(time - content.time) > WRONG_TIME_MS
+        val label = getLabel(
+            found.epoch,
+            content.time,
+            found.isOutdated,
+            isWrongTime,
+            sharedBy = found.sharedBy,
+            getName = ::getUserName,
+        )
         return Opened(shown, label, file, name)
     }
 

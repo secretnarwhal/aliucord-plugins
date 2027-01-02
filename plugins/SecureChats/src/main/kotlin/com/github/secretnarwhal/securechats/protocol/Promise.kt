@@ -53,6 +53,16 @@ class Promise<T>(private val executor: Executor) {
         return result
     }
 
+    /** Runs this after the promise, also if it failed */
+    fun always(action: () -> Unit): Promise<T> {
+        val result = Promise<T>(executor)
+        whenDone({ result.attempt { it.also { action() } } }, { error ->
+            action()
+            result.reject(error)
+        })
+        return result
+    }
+
     fun recover(change: (Throwable) -> T): Promise<T> {
         val result = Promise<T>(executor)
         whenDone({ result.resolve(it) }, { error -> result.attempt { change(error) } })

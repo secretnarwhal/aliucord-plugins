@@ -234,7 +234,7 @@ class Sending(
 
     private fun refuse(channelId: Long, error: Throwable) {
         report(error)
-        if (error.message == BLOCKED) openChat(channelId)
+        if (error.message == BLOCKED || error.message == NOT_LET_IN) openChat(channelId)
     }
 
     /** The text box is empty already when this happens */

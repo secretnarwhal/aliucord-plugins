@@ -8,7 +8,6 @@ import com.discord.models.domain.ModelMessageDelete
 import com.discord.models.domain.ModelPayload
 import com.discord.stores.StoreMessagesLoader
 import com.discord.stores.StoreStream
-import com.github.secretnarwhal.securechats.protocol.RawMessage
 import com.github.secretnarwhal.securechats.protocol.isAfter
 import com.github.secretnarwhal.securechats.protocol.isHidden
 import de.robv.android.xposed.XC_MethodHook.MethodHookParam
@@ -57,9 +56,8 @@ class Receiving(private val chats: Chats, private val patcher: PatcherAPI, priva
     private fun receive(message: ApiMessage): Boolean {
         val channelId = message.g()
         if (!isPrivate(channelId)) return false
-        val content = message.i().orEmpty()
-        chats.onMessage(channelId, RawMessage(message.o(), message.e()?.id ?: 0, content))
-        return isHidden(content)
+        chats.onMessage(channelId, toRaw(message))
+        return isHidden(message.i().orEmpty())
     }
 
     private fun filter(chunk: StoreMessagesLoader.ChannelChunk): StoreMessagesLoader.ChannelChunk {

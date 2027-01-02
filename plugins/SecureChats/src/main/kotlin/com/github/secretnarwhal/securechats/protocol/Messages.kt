@@ -4,14 +4,18 @@ import java.security.GeneralSecurityException
 
 private val MAGIC_TEXT = toBase64(MAGIC)
 
+/** 0x20 and 0x21 were the group keys of versions before 1.2, which had no list of who was let in */
 object Type {
     const val TEXT = 0x01
     const val INIT = 0x10
     const val REPLY = 0x11
     const val CONFIRM = 0x12
     const val REQUEST = 0x13
-    const val GROUP_KEY = 0x20
-    const val GROUP_SHARE = 0x21
+    const val PAIR = 0x22
+    const val GROUP_KEY = 0x23
+    const val GROUP_SHARE = 0x24
+    const val GROUP_HISTORY = 0x25
+    const val JOIN = 0x26
     const val DEVICES = 0x30
 }
 

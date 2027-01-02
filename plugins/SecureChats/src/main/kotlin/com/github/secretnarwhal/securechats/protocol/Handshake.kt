@@ -14,7 +14,11 @@ class Chat(
     val linkKey: ByteArray? = null,
     /** For strangers: the user decides whether to answer their first init */
     val mustAsk: Boolean = false,
-)
+    /** The two are members of this group, and use the key only for it */
+    val isPair: Boolean = false,
+) {
+    val pairId get() = if (isPair) partnerId else null
+}
 
 class Session(
     override val epoch: Long,
@@ -111,8 +115,12 @@ private fun finish(body: ByteArray, root: ByteArray, role: String) = concat(body
 private fun isFinished(bytes: ByteArray, root: ByteArray, role: String) =
     isEqual(getMac(bytes), mac(derive(root, "confirm $role"), withoutMac(bytes)))
 
+/** Keys of one pair can't be passed off as those of another. [partnerId] is only for those */
+fun getDeviceContext(userId: Long, channelId: Long, partnerId: Long?) =
+    concat(id(userId), id(channelId), if (partnerId == null) ByteArray(0) else id(partnerId))
+
 private fun boxKey(linkKey: ByteArray, chat: Chat) =
-    derive(checkLinkKey(linkKey), "device box", concat(id(chat.userId), id(chat.channelId)))
+    derive(checkLinkKey(linkKey), "device box", getDeviceContext(chat.userId, chat.channelId, chat.pairId))
 
 /** Random if there are no other devices, so that the partner doesn't know */
 private fun createBox(session: Session, previous: String, before: ByteArray, chat: Chat, random: Random) =

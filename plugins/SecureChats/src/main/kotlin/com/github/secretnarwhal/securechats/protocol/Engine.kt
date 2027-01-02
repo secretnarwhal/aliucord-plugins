@@ -1,14 +1,18 @@
 package com.github.secretnarwhal.securechats.protocol
 
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executor
 
 // Connects the protocol to a chat app: loads what was missed, saves, posts and asks for what is missing
 
 /** Messages can arrive in another order than that of their ids */
 private const val SETTLE_MS = 1000L
 private const val REQUEST_DELAY_MS = 10_000L
+
+/** Others give a copy of the group key by themselves */
+private const val GROUP_REQUEST_DELAY_MS = 30_000L
 private const val REQUEST_INTERVAL_MS = 60_000L
 private const val SHARE_DELAY_MS = 3000L
 private const val MAX_REQUESTS = 3
@@ -22,6 +26,33 @@ private const val MAX_RETRIES = 8
 /** How often something is posted without ever being in the chat after that */
 private const val MAX_UNSEEN_POSTS = 3
 
+/** Exchanges with members that somebody else let in, at the same time */
+private const val MAX_INTRODUCTIONS = 3
+
+/** If the answer never came */
+private const val RESTART_MS = DAY_MS
+private const val MAX_JOINS = 3
+private const val MAX_PROOFS = 8
+
+/** Waiting for a copy normally ends by itself. After this the user can ask to be let in again */
+private const val ASK_AGAIN_MS = 60 * 60 * 1000L
+
+/** If nobody let the user in until then, maybe nobody has the key anymore */
+private const val NO_ANSWER_MS = DAY_MS
+
+/** The private keys of a wish to join are deleted after this, if nobody let the user in */
+private const val MAX_JOIN_MS = 30 * DAY_MS
+
+/** Replies of one member to a wish to join */
+private const val MAX_JOIN_ANSWERS = 3
+
+/** How far back a device looks for the start of a secure chat in a group that it doesn't know yet */
+private const val MAX_START_MESSAGES = 1000
+
+/** Chats that this device doesn't know yet are checked for what came while Discord was closed */
+private const val MAX_NEW_CHATS = 25
+private const val NEW_CHAT_MS = 30 * DAY_MS
+
 /** Old keys in QR codes. More would take too long to scan */
 private const val MAX_QR_KEYS = 400
 
@@ -29,113 +60,21 @@ private const val MAX_QR_KEYS = 400
 private const val CATCH_UP_MS = ROTATE_AFTER_MS + DAY_MS
 const val WRONG_TIME_MS = 10 * 60 * 1000L
 
-/** [userIds] are the others, [lastMessageId] is null if there is none */
-class Channel(val isGroup: Boolean, val userIds: List<Long>, val lastMessageId: Long?)
+/** Hidden messages that were edited don't count, see [RawMessage] */
+private fun parseRaw(message: RawMessage) = parse(message.text)?.takeUnless { message.isEdited && it.type >= 0x10 }
 
-interface Platform {
-    /** Has to have a single thread */
-    val executor: Executor
-    val random: Random
-
-    fun now(): Long
-
-    fun wait(ms: Long): Promise<Unit>
-
-    fun saveChat(channelId: Long, chat: ChatRecord): Promise<Unit>
-
-    fun saveLinkKey(linkKey: ByteArray): Promise<Unit>
-
-    fun post(channelId: Long, text: String): Promise<Unit>
-
-    /** The oldest messages after an id, or the newest ones without one */
-    fun fetch(channelId: Long, after: Long?, limit: Int): Promise<List<RawMessage>>
-
-    fun exists(channelId: Long, messageId: Long): Promise<Boolean>
-
-    /** Returns null for everything that isn't a DM or group DM */
-    fun getChannel(channelId: Long): Channel?
-
-    fun getDm(userId: Long): Long?
-
-    /** Whether the user has to agree before a first secure chat with this person */
-    fun mustAsk(channelId: Long, partnerId: Long): Boolean
-
-    fun onEvent(channelId: Long, event: Event)
-
-    fun onError(error: Throwable)
-}
-
-data class GroupKey(
-    override val epoch: Long,
-    override val keyId: String,
-    override val secret: ByteArray,
-    /** When it was replaced, 0 for the current one */
-    val until: Long,
-) : MessageKey
-
-data class GroupChat(
-    val state: GroupState? = null,
-    val keys: List<GroupKey> = emptyList(),
-    /** Made here, but not in the chat yet */
-    val made: List<GroupSession> = emptyList(),
-    val isSecure: Boolean = false,
-    /** Somebody who shouldn't have the current key could have it */
-    val isStale: Boolean = false,
-    val since: Long = 0,
-    val messages: Int = 0,
-)
-
-/** How often something was asked for. [since] is the last message before that */
-data class Asked(val since: Long, val count: Int, val time: Long)
-
-data class ChatRecord(
-    val dm: DmState? = null,
-    val group: GroupChat? = null,
-    /** Everything up to this message was handled */
-    val cursor: Long? = null,
-    /** Own messages that the partner needs, by id */
-    val posted: Map<Long, String> = emptyMap(),
-    val requests: Map<String, Asked> = emptyMap(),
-    /** The last message of somebody else */
-    val active: Long? = null,
-    val hasPlugin: Boolean = false,
-    /** Keys that an unlinked device has */
-    val unsafe: List<String>? = null,
-    /** When this device learned that the chat is encrypted */
-    val secureSince: Long? = null,
-    /** Somebody wrote with this key, and it isn't known yet whether this device just missed it */
-    val unknownKeyId: String? = null,
-) {
-    val isSecure get() = dm?.isSecure == true || group?.isSecure == true
-}
-
-enum class Problem { MISSING, INVALID, NEWER, HIDDEN }
-
-sealed class ReadResult {
-    class Text(
-        val text: String,
-        val time: Long,
-        val epoch: Long,
-        val keyId: String,
-        val isOutdated: Boolean,
-        val isWrongTime: Boolean,
-        val isCopy: Boolean,
-    ) : ReadResult()
-
-    class Failed(val problem: Problem) : ReadResult()
-}
-
-/** What is needed to decrypt a file. [key] is null if this device doesn't have it */
-class OpenedFile(val key: FileKey?, val epoch: Long, val isOutdated: Boolean)
+private fun toGroupKey(entry: Entry) =
+    GroupKey(entry.epoch, entry.keyId, entry.secret, entry.until, if (entry.isShared) 0 else null)
 
 /**
  * Everything that returns a [Promise] can be called from any thread, and so can [read], [openFile], [isSecure],
- * [isUnexpectedlyPlain] and [getRecord]. The work is done on the thread of the platform's executor
+ * [isUnexpectedlyPlain], [getRecord], [getGroupView] and [getAttention].
+ * The work is done on the thread of the platform's executor
  */
 class Engine(
     private val platform: Platform,
     val userId: Long,
-    @Volatile private var linkKey: ByteArray?,
+    account: Account,
     saved: Map<Long, ChatRecord>,
 ) {
     private class Runtime(var queue: Promise<Unit>) {
@@ -148,19 +87,61 @@ class Engine(
         var failures = 0
 
         /** When each was posted, null until then. They are removed once they are in the chat */
-        val inFlight = HashMap<String, Long?>()
+        val inFlight = LinkedHashMap<String, Long?>()
 
         /** How often each was posted since it was last in the chat */
         val posts = HashMap<String, Int>()
         var lastSeen: Long? = null
+
+        /** Group keys made here that didn't show up in the chat */
+        var unseenKeys = 0
+
+        /** Waits for other members that could give away copies of the group key */
+        var isSharing = false
+
+        /** Waits for other members that could make a key without somebody who left */
+        var isReplacing = false
+
+        /** Looks for a secure chat even if the last messages have nothing of one */
+        var isSearching = false
+        var isSearched = false
+
+        /** The keys of the only secure chat in a group that is seen for the first time, see [findChat] */
+        var start: List<String>? = null
     }
 
-    private val records: MutableMap<Long, ChatRecord> = ConcurrentHashMap(saved)
+    /** The key with a member that counts here, and whether an unlinked device has it */
+    private class MemberKey(val key: MessageKey, val isUnsafe: Boolean)
+
+    private class SecureDm(val id: Long, val dm: DmState)
+
+    private class JoinAnswer(val id: Long, val text: String, val key: Session, val pending: Pending)
+
+    private class Missing(
+        val text: String,
+        /** Somebody who was active after something was posted should have answered it. Not for what several people or devices can answer */
+        val isForPartner: Boolean = false,
+        val active: Long? = null,
+    )
+
+    private class ReadKey(val key: MessageKey, val isOutdated: Boolean, val sharedBy: Long? = null)
+
+    private val records: MutableMap<Long, ChatRecord> = ConcurrentHashMap(saved.mapValues { (_, record) -> reopen(record) })
+
+    /** The last message of each chat that came while this was running */
+    private val live = HashMap<Long, Long>()
     private val runtimes = HashMap<Long, Runtime>()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val nonces = LinkedHashMap<String, Long>()
+
+    /** Shared keys that fit a message */
+    private val proven = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<ByteArray, Boolean>()))
     private val promises = Promises(platform.executor)
     val random = platform.random
+
+    @Volatile private var linkKey = account.linkKey
+    private var checked = account.checked
+    private var searched = account.searched
 
     @Volatile private var isStopped = false
 
@@ -168,15 +149,31 @@ class Engine(
 
     private fun now() = platform.now()
 
-    private fun fail(message: String) = promises.rejected<Nothing>(IllegalStateException(message))
+    private fun fail(message: String): Promise<Unit> = promises.rejected(IllegalStateException(message))
 
     private fun checkRunning() = check(!isStopped) { "Stopped" }
+
+    /** Version 1.1 didn't notice who left and came back */
+    private fun reopen(record: ChatRecord): ChatRecord {
+        if (record.cursor == null || record.group?.legacyIds == null) return record
+        return record.copy(cursor = toSnowflake(getTime(record.cursor) - CATCH_UP_MS))
+    }
 
     private fun getRuntime(channelId: Long) = runtimes[channelId] ?: Runtime(done).also { runtimes[channelId] = it }
 
     private fun recordOf(channelId: Long) = records[channelId] ?: ChatRecord()
 
-    private fun getState(channelId: Long) = recordOf(channelId).dm ?: DmState()
+    private fun getOtherIds(channelId: Long) = platform.getChannel(channelId)?.userIds.orEmpty()
+
+    private fun getUserIds(channelId: Long) = getOtherIds(channelId) + userId
+
+    private fun getGroup(channelId: Long) = recordOf(channelId).group ?: GroupChat()
+
+    private fun getPair(channelId: Long, memberId: Long) = getGroup(channelId).pairs[memberId] ?: Pair()
+
+    /** [memberId] is for the keys that two members of a group only use for that */
+    private fun getState(channelId: Long, memberId: Long? = null) =
+        if (memberId != null) getPair(channelId, memberId).dm else recordOf(channelId).dm ?: DmState()
 
     private fun setRecord(channelId: Long, record: ChatRecord) {
         records[channelId] = record
@@ -186,9 +183,30 @@ class Engine(
     private inline fun change(channelId: Long, update: ChatRecord.() -> ChatRecord) =
         setRecord(channelId, recordOf(channelId).update())
 
+    private inline fun changeGroup(channelId: Long, update: GroupChat.() -> GroupChat) {
+        val group = getGroup(channelId).update()
+        change(channelId) { copy(group = group) }
+    }
+
+    private inline fun changePair(channelId: Long, memberId: Long, update: Pair.() -> Pair) {
+        val pair = getPair(channelId, memberId).update()
+        changeGroup(channelId) { copy(pairs = pairs + (memberId to pair)) }
+    }
+
+    private fun setState(channelId: Long, dm: DmState, memberId: Long? = null) =
+        if (memberId != null) changePair(channelId, memberId) { copy(dm = dm) } else change(channelId) { copy(dm = dm) }
+
+    /** Also if the user closed the DM, otherwise a changed key would look like a new person in groups */
+    private fun getDm(partnerId: Long) =
+        platform.getDm(partnerId) ?: records.entries.find { it.value.dm != null && it.value.partnerId == partnerId }?.key
+
+    private fun isGroup(channelId: Long) = platform.getChannel(channelId)?.isGroup ?: (records[channelId]?.group != null)
+
     // Another engine can have the same keys after this one was stopped
     private fun save(channelId: Long): Promise<Unit> {
-        if (isStopped) return fail("Stopped").then { done }
+        if (isStopped) return fail("Stopped")
+        val channel = platform.getChannel(channelId)
+        if (channel != null && !channel.isGroup) change(channelId) { copy(partnerId = channel.userIds[0]) }
         if (isSecure(channelId) && recordOf(channelId).secureSince == null) {
             change(channelId) { copy(secureSince = now()) }
             platform.onEvent(channelId, Event.SECURED)
@@ -212,136 +230,498 @@ class Engine(
     private fun getChat(channelId: Long, partnerId: Long) =
         Chat(channelId, userId, partnerId, linkKey, platform.mustAsk(channelId, partnerId))
 
+    private fun getPairChat(channelId: Long, partnerId: Long) = Chat(channelId, userId, partnerId, linkKey, isPair = true)
+
+    private fun isSafeAgain(unsafe: List<String>?, dm: DmState?) =
+        unsafe != null && dm?.session != null && dm.session.keyId !in unsafe
+
     private fun onEvents(channelId: Long, partnerId: Long, hadKey: Boolean, events: List<Event>) {
         for (event in events) platform.onEvent(channelId, event)
         val record = recordOf(channelId)
-        val keyId = record.dm?.session?.keyId
-        val isSafeAgain = record.unsafe != null && keyId != null && keyId !in record.unsafe
+        val isSafeAgain = isSafeAgain(record.unsafe, record.dm)
         if (isSafeAgain) change(channelId) { copy(unsafe = null) }
+        for (id in records.keys.toList()) {
+            if (getGroup(id).pairs.containsKey(partnerId) && endReplaced(id, partnerId)) scheduleSync(id)
+        }
         if (Event.ESTABLISHED !in events && !isSafeAgain) return
         for (id in records.keys.toList()) {
-            val group = recordOf(id).group ?: continue
-            if (platform.getChannel(id)?.userIds?.contains(partnerId) != true) continue
+            if (recordOf(id).group == null || partnerId !in getOtherIds(id)) continue
             // Somebody else may have had the key before
-            if (hadKey) change(id) { copy(group = group.copy(isStale = true)) }
+            if (hadKey) changeGroup(id) { copy(isStale = true) }
             scheduleSync(id)
         }
     }
 
     // Groups
 
-    private fun findDmKey(partnerId: Long, keyId: String, time: Long): DmKey? {
-        val state = platform.getDm(partnerId)?.let { records[it]?.dm } ?: return null
-        val found = findKey(state, keyId, time) ?: return null
-        val current = getSendKey(state)
-        return DmKey(found.key, current is SendKey.Key && current.key.keyId == keyId)
+    /** They got a key after they asked */
+    private fun forgetAsked(channelId: Long, memberId: Long) = changeGroup(channelId) { copy(asked = asked - memberId) }
+
+    private fun onPairEvents(channelId: Long, memberId: Long, hadKey: Boolean, events: List<Event>) {
+        if (Event.WARNING in events) platform.onEvent(channelId, Event.WARNING, memberId)
+        val pair = getPair(channelId, memberId)
+        val isSafeAgain = isSafeAgain(pair.unsafe, pair.dm)
+        if (isSafeAgain) changePair(channelId, memberId) { copy(unsafe = null) }
+        if (Event.ESTABLISHED in events) forgetAsked(channelId, memberId)
+        // Somebody else may have had the key before
+        if (isSafeAgain || hadKey && Event.ESTABLISHED in events) changeGroup(channelId) { copy(isStale = true) }
     }
 
-    private fun addGroupKeys(group: GroupChat, keys: List<GroupKey>): GroupChat {
-        val all = ArrayList(group.keys)
-        for (key in keys) if (all.none { it.keyId == key.keyId }) all.add(key)
-        return group.copy(keys = all, isSecure = true)
+    private fun getDmKeyId(memberId: Long) = getDm(memberId)?.let { records[it]?.dm?.session?.keyId }
+
+    /**
+     * Once the 1:1 chat has another key than the one that the user replaced here, it counts again.
+     * Whoever had the replacing one may not have the next group key
+     */
+    private fun endReplaced(channelId: Long, memberId: Long): Boolean {
+        val replacesDm = getPair(channelId, memberId).replacesDm
+        val keyId = getDmKeyId(memberId)
+        if (replacesDm == null || keyId == null || replacesDm == keyId) return false
+        changePair(channelId, memberId) { copy(replacesDm = null) }
+        changeGroup(channelId) { copy(isStale = true) }
+        return true
     }
 
-    private fun handleGroupMessage(channelId: Long, raw: RawMessage, userIds: List<Long>) {
-        val message = parse(raw.text) ?: return
-        val group = recordOf(channelId).group ?: GroupChat()
-        val linkKey = linkKey
-        val isOwn = raw.senderId == userId
-        when {
-            message.type == Type.GROUP_KEY || message.type == Type.GROUP_SHARE -> {
-                val next = handleGroupKeyMessage(channelId, raw, message, group, userIds)
-                change(channelId) { copy(group = next) }
-            }
-            message.type == Type.DEVICES && isOwn && linkKey != null -> {
-                val entries = openDevicesMessage(message.bytes, linkKey, userId, channelId)
-                change(channelId) { copy(group = addGroupKeys(group, entries.map { toGroupKey(it) })) }
-            }
-            message.type == Type.REQUEST && !isOwn -> {
-                val request = readRequest(message.bytes)
-                if (request.wanted == Wanted.GROUP_KEY) {
-                    inBackground(shareLater(channelId, raw.senderId, toHex(request.id), raw.id))
+    /** The 1:1 chat with a member, if it has a key. Then only that one counts, otherwise its warnings could be avoided in a group */
+    private fun getSecureDm(channelId: Long, memberId: Long): SecureDm? {
+        val id = getDm(memberId) ?: return null
+        val dm = records[id]?.dm?.takeIf { it.session != null } ?: return null
+        return if (getPair(channelId, memberId).replacesDm == null) SecureDm(id, dm) else null
+    }
+
+    private fun getMemberDm(channelId: Long, memberId: Long) =
+        getSecureDm(channelId, memberId)?.dm ?: getState(channelId, memberId)
+
+    private fun getMemberKey(channelId: Long, memberId: Long): MemberKey? {
+        val secure = getSecureDm(channelId, memberId)
+        val key = if (secure != null) (getSendKey(secure.dm) as? SendKey.Key)?.key else getLockKey(getState(channelId, memberId))
+        val unsafe = if (secure != null) records[secure.id]?.unsafe else getPair(channelId, memberId).unsafe
+        return key?.let { MemberKey(it, it.keyId in unsafe.orEmpty()) }
+    }
+
+    /** The key that group keys are locked with for a member */
+    private fun getLock(channelId: Long, memberId: Long) = getMemberKey(channelId, memberId)?.takeIf { !it.isUnsafe }?.key
+
+    /** The keys that a member can have if they are still the same person on the same device. Nothing that was given up */
+    private fun getSharedKeys(channelId: Long, memberId: Long): List<MessageKey> {
+        val found = getMemberKey(channelId, memberId) ?: return emptyList()
+        return getNextKeys(getMemberDm(channelId, memberId), found.key) + found.key
+    }
+
+    private fun getLocks(channelId: Long, memberIds: List<Long>): Map<Long, MessageKey> {
+        val locks = LinkedHashMap<Long, MessageKey>()
+        for (id in memberIds) if (id != userId) getLock(channelId, id)?.let { locks[id] = it }
+        return locks
+    }
+
+    /**
+     * What a member answered to the user's wish to join. Discord can make that up, so it is only good for the group key that
+     * lets the user in. After that the wish is over, and everybody else has to show a proof
+     */
+    private fun getJoinAnswers(channelId: Long, memberId: Long): List<JoinAnswer> {
+        val join = getGroup(channelId).join ?: return emptyList()
+        return join.answers.filter { it.memberId == memberId }.mapNotNull { answer ->
+            val bytes = parse(answer.text)?.bytes ?: return@mapNotNull null
+            val initHash = readReply(bytes).initHash
+            val answered = join.pending.find { isEqual(hashInit(it.init), initHash) }
+            val key = answered?.let { acceptReply(getPairChat(channelId, memberId), null, it, bytes) }
+            if (key == null) null else JoinAnswer(answer.id, answer.text, key, answered)
+        }
+    }
+
+    private fun findDmKey(channelId: Long, memberId: Long, keyId: String, time: Long): DmKey? {
+        val current = getLock(channelId, memberId)
+        if (current?.keyId == keyId) return DmKey(current, true)
+        if (getSecureDm(channelId, memberId) == null) {
+            val answer = getJoinAnswers(channelId, memberId).find { it.key.keyId == keyId }
+            if (answer != null) return DmKey(answer.key, true)
+        }
+        val states = listOf(getDm(memberId)?.let { records[it]?.dm }, getState(channelId, memberId))
+        // Not with one that was replaced before this, or that the user didn't accept: somebody else could have it
+        val found = states.mapNotNull { state -> state?.let { findKey(it, keyId, time) } }.find { !it.isOutdated }
+        return found?.let { DmKey(it.key, false) }
+    }
+
+    /** The user has this group key from the member, so the key of the two that it was locked with is real too */
+    private fun confirmMember(channelId: Long, memberId: Long, lock: String, messageId: Long, answer: JoinAnswer?) {
+        val before = getState(channelId, memberId)
+        val chat = getPairChat(channelId, memberId)
+        val result = if (answer != null) {
+            val pending = before.copy(pending = answer.pending.copy(isPosted = true))
+            handle(pending, chat, RawMessage(answer.id, memberId, answer.text), now(), random)
+        } else {
+            confirmByUse(before, chat, lock, messageId, now(), random)
+        }
+        if (result.state === before) return
+        setState(channelId, result.state, memberId)
+        onPairEvents(channelId, memberId, before.session != null, result.events)
+    }
+
+    /**
+     * A member or another device of the user showed that they use this key. Until the user decided, this device locks nothing
+     * for them, so neither key gets the next group key from here
+     */
+    private fun noticeKey(channelId: Long, memberId: Long, keyId: String, offer: (DmState, String) -> Result) {
+        if (getSecureDm(channelId, memberId) != null) return
+        val result = offer(getState(channelId, memberId), keyId)
+        if (result.events.isEmpty()) return
+        setState(channelId, result.state, memberId)
+        changeGroup(channelId) { copy(isStale = true) }
+        onPairEvents(channelId, memberId, true, result.events)
+    }
+
+    /** [isChosen]: the user chose the chat of this key, which was in the chat before */
+    private fun handleGroupKeyMessage(channelId: Long, raw: RawMessage, userIds: List<Long>, isChosen: Boolean = false) {
+        val parsed = parse(raw.text) ?: return
+        val senderId = raw.senderId
+        val message = readGroupKey(parsed.bytes, parsed.type, channelId, senderId)
+        val keyId = message.keyId
+        val isShare = parsed.type == Type.GROUP_SHARE || isChosen
+        val runtime = getRuntime(channelId)
+        val time = getTime(raw.id)
+        val made = getGroup(channelId).made.find { it.keyId == keyId }
+        if (made != null) runtime.unseenKeys = 0
+
+        val lock = message.wraps.find { it.recipientId == userId }?.dmKeyId
+        val answer = getJoinAnswers(channelId, senderId).find { it.key.keyId == lock }
+        val opened = made?.let { Opened(it, true) }
+            ?: openLinkedKey(getGroup(channelId), message)
+            ?: openGroupKey(message, userId) { memberId, dmKeyId -> findDmKey(channelId, memberId, dmKeyId, time) }
+        val group = getGroup(channelId)
+        val saved = RawMessage(raw.id, senderId, raw.text)
+        val context = KeyContext(userId, time, now(), saved, userIds, runtime.start.orEmpty())
+        val handled = if (isShare) handleGroupShare(group, message, opened, context) else handleGroupKey(group, message, opened, context)
+        val next = if (handled !== group || isShare) updateLacking(handled, message, isShare && !isChosen) else group
+        if (next === group) return
+        changeGroup(channelId) { next }
+
+        // Discord can repeat older messages, so this is only about a key that counts from now on
+        val isNews = (next.next?.keyId ?: next.current?.keyId) == keyId && (isShare || keyId !in group.seen)
+        if (isNews && senderId != userId && lock != null && opened != null && !opened.isCurrent) {
+            noticeKey(channelId, senderId, lock, ::offerPrevious)
+        }
+        if (isNews && senderId == userId && made == null) {
+            for (wrap in message.wraps) noticeKey(channelId, wrap.recipientId, wrap.dmKeyId, ::offerDevice)
+        }
+        if (next.current == null || next.current === group.current) return
+        if (group.current == null || !isReader(group, userId)) {
+            // It could have been turned off for the time without a key
+            if (recordOf(channelId).secureSince != null) platform.onEvent(channelId, Event.SECURED)
+            if (group.join != null && made == null) platform.onEvent(channelId, Event.LET_IN)
+        }
+
+        // The message with the confirmation may have been deleted, but this shows that they have the key
+        if (senderId != userId && lock != null && opened?.isCurrent == true && getSecureDm(channelId, senderId) == null) {
+            confirmMember(channelId, senderId, lock, raw.id, answer)
+        }
+
+        // These needed a copy of the group key
+        for ((memberId, pair) in getGroup(channelId).pairs) {
+            val waiting = pair.waiting ?: continue
+            changePair(channelId, memberId) { copy(waiting = null) }
+            val bytes = parse(waiting.text)?.bytes
+            if (pair.dm.session == null && pair.dm.pending == null && bytes != null) handlePair(channelId, waiting, bytes, userIds)
+        }
+    }
+
+    private fun handlePair(channelId: Long, message: RawMessage, messageBytes: ByteArray, userIds: List<Long>) {
+        val id = message.id
+        val senderId = message.senderId
+        val isOwn = senderId == userId
+        val content = readPair(messageBytes, senderId)
+        val type = content.type
+        val bytes = content.bytes
+        if (!isOwn && (content.partnerId != userId || senderId !in userIds)) return
+        val memberId = if (isOwn) content.partnerId else senderId
+        val group = getGroup(channelId)
+        if (group.importedUntil != null && !isAfter(id, group.importedUntil)) return
+        var pair = getPair(channelId, memberId)
+
+        val init = if (isOwn) null else getProvenInit(type, bytes)
+        if (init != null) {
+            // Only the 1:1 chat can change a key that was made there
+            if (getSecureDm(channelId, memberId) != null) return
+            val proofKeyId = content.proof?.let { checkProof(group, it, senderId, userId, bytes) }
+            if (type == Type.INIT) {
+                if (proofKeyId == null) {
+                    val canWait = content.proof != null && (group.next != null || group.current == null)
+                    if (canWait) changePair(channelId, memberId) { copy(waiting = RawMessage(id, senderId, message.text)) }
+                    return
+                }
+                pair = pair.copy(proofs = lastOf(pair.proofs + (init to proofKeyId), MAX_PROOFS), waiting = null)
+            } else {
+                val join = group.join
+                val pending = join?.pending?.find { toHex(hashInit(it.init)) == init }
+                if (if (init in pair.proofs) proofKeyId == null else pending == null) return
+                if (pending != null && (pair.dm.session != null || pair.dm.ready != null)) {
+                    val result = offerReply(pair.dm, getPairChat(channelId, memberId), pending, bytes, random)
+                    setState(channelId, result.state, memberId)
+                    return onPairEvents(channelId, memberId, true, result.events)
+                }
+                if (join != null && pending != null) {
+                    val (own, others) = join.answers.partition { it.memberId == memberId }
+                    val answers = (own + Answer(memberId, toText(bytes), id)).takeLast(MAX_JOIN_ANSWERS)
+                    return changeGroup(channelId) { copy(join = join.copy(answers = others + answers)) }
                 }
             }
         }
+
+        val result = handle(pair.dm, getPairChat(channelId, memberId), RawMessage(id, senderId, toText(bytes)), now(), random)
+        val isNeeded = isOwn && (type == Type.INIT || type == Type.REPLY)
+        val posted = if (isNeeded) lastOf(pair.posted + (id to toBase64(bytes)), MAX_POSTED) else pair.posted
+        changePair(channelId, memberId) { pair.copy(dm = result.state, posted = posted) }
+        onPairEvents(channelId, memberId, pair.dm.session != null, result.events)
     }
 
-    private fun handleGroupKeyMessage(
-        channelId: Long,
-        raw: RawMessage,
-        message: Parsed,
-        before: GroupChat,
-        userIds: List<Long>,
-    ): GroupChat {
-        val time = getTime(raw.id)
-        val key = readGroupKey(message.bytes, message.type, channelId, raw.senderId)
-        val session = before.made.find { it.keyId == key.keyId }
-            ?: openGroupKey(key, userId) { partnerId, keyId -> findDmKey(partnerId, keyId, time) }
-        val state = handleGroupKey(before.state, key, session, message.type == Type.GROUP_SHARE, userIds)
-        var group = before
-        if (state?.keyId != before.state?.keyId) {
-            group = group.copy(
-                keys = group.keys.map { if (it.until != 0L) it else it.copy(until = time) },
-                since = now(),
-                messages = 0,
-                isStale = false,
+    private fun handleJoin(channelId: Long, message: RawMessage, bytes: ByteArray, userIds: List<Long>) {
+        val id = message.id
+        val senderId = message.senderId
+        val group = getGroup(channelId)
+        if (senderId == userId) {
+            val join = group.join ?: return
+            if (isEqual(join.bytes, bytes)) changeGroup(channelId) { copy(join = join.copy(messageId = id)) }
+            return
+        }
+        val join = readJoin(bytes)
+        if (senderId !in userIds || join.hash in group.seenJoins) return
+        // Throws if the public key is invalid, because then nobody could be let in with it
+        createReply(getPairChat(channelId, senderId), null, readInit(join.init), random)
+        changeGroup(channelId) {
+            copy(
+                seenJoins = (seenJoins + join.hash).takeLast(MAX_TRACKED * 2),
+                // They gave up the one that they started
+                others = others.filter { it.makerId != senderId },
             )
         }
-        // Somebody encrypts this group, even if there is no copy for this device
-        group = group.copy(
-            state = state,
-            isSecure = group.isSecure || state != null,
-            made = group.made.filter { it.keyId != key.keyId },
-        )
-        if (session == null || raw.senderId !in userIds) return group
-        val until = if (state?.keyId == session.keyId) 0 else time
-        return addGroupKeys(group, listOf(GroupKey(session.epoch, session.keyId, session.secret, until)))
-    }
-
-    private fun toGroupKey(entry: Entry) = GroupKey(entry.epoch, entry.keyId, entry.secret, entry.until)
-
-    private fun getDmKeys(userIds: List<Long>): Map<Long, MessageKey> {
-        val dmKeys = LinkedHashMap<Long, MessageKey>()
-        for (id in userIds) {
-            val key = platform.getDm(id)?.let { getSendKey(getState(it)) }
-            if (key is SendKey.Key) dmKeys[id] = key.key
+        val hasKey = hasJoinKey(join, channelId, senderId, userId, getSharedKeys(channelId, senderId))
+        val dmId = if (getPair(channelId, senderId).replacesDm != null) getDm(senderId) else null
+        val dmKey = dmId?.let { records[it]?.dm?.session }
+        val hasDmKey = dmKey != null && hasJoinKey(join, channelId, senderId, userId, listOf(dmKey))
+        val canAnswer = isActive(group, userId)
+        val before = group.asked[senderId]
+        // Then they only miss a copy. But if somebody else asked as them, this takes the place of that
+        if (isReader(group, senderId) && hasKey && canAnswer && before == null) {
+            return changeGroup(channelId) { copy(lacking = addId(lacking, senderId)) }
         }
-        return dmKeys
+        val isIgnored = before?.isIgnored == true
+        val isAnnounced = before?.isAnnounced == true
+        val isNews = canAnswer && !isIgnored && !isAnnounced
+        val asked = Asked(join.init, join.hash, id, hasKey, hasDmKey, isIgnored, isAnnounced || isNews)
+        changeGroup(channelId) { copy(asked = this.asked + (senderId to asked)) }
+        if (isNews) platform.onEvent(channelId, Event.WANTS_IN, senderId)
     }
 
-    /** Members wait for each other, so that only one answers */
-    private fun shareLater(channelId: Long, recipientId: Long, keyId: String, requestId: Long): Promise<Unit> {
-        val session = recordOf(channelId).group?.state?.session
-        if (session == null || session.keyId != keyId || recipientId !in session.memberIds) return done
-        if (now() - getTime(requestId) > REQUEST_INTERVAL_MS) return done
-        return platform.wait(session.memberIds.indexOf(userId) * SHARE_DELAY_MS)
-            .then { syncDm(recipientId) }
-            .then { enqueue(channelId) { syncNow(channelId).then { shareNow(channelId, recipientId, keyId, requestId) } } }
+    private fun handleHistory(channelId: Long, message: RawMessage, bytes: ByteArray) {
+        val history = readHistory(bytes)
+        val group = getGroup(channelId)
+        val senderId = message.senderId
+        if (senderId == userId) {
+            val change = group.changes[history.recipientId] ?: return
+            changeGroup(channelId) { copy(changes = changes + (history.recipientId to change.copy(isShared = true))) }
+        } else if (history.recipientId == userId && senderId in group.current?.allowedIds.orEmpty() && isReader(group, senderId)) {
+            val found = findDmKey(channelId, senderId, history.dmKeyId, getTime(message.id))
+            if (found?.isCurrent != true) return
+            changeGroup(channelId) { addSharedKeys(group, openHistory(history, channelId, senderId, found.key)) }
+        }
     }
 
-    private fun shareNow(channelId: Long, recipientId: Long, keyId: String, requestId: Long): Promise<Unit> {
-        val name = "share $keyId $recipientId"
-        val record = recordOf(channelId)
-        val current = record.group?.state?.session
-        val dmKeys = getDmKeys(listOf(recipientId))
-        val count = record.requests[name]?.count ?: 0
-        if (current == null || current.keyId != keyId || recipientId in current.readerIds && count > 0) return done
-        if (dmKeys.isEmpty() || count >= MAX_REQUESTS) return done
-        if (platform.getChannel(channelId)?.userIds?.contains(recipientId) != true) return done
-        change(channelId) { copy(requests = lastOf(requests + (name to Asked(requestId, count + 1, now())), MAX_TRACKED)) }
-        return save(channelId).then { post(channelId, shareGroupKey(channelId, userId, current, dmKeys)) }
+    private fun addLinkedKeys(channelId: Long, entries: List<Entry>) {
+        val (groupEntries, readable) = entries.partition { it.kind == EntryKind.GROUP }
+        val before = getGroup(channelId)
+        changeGroup(channelId) { addGroupKeys(before, readable.map { toGroupKey(it) }) }
+        val next = before.next
+        // Discord can repeat an older message of the other device
+        val own = groupEntries.firstOrNull()
+        if (own == null || isReplaced(before, own.keyId)) return
+        val isNeeded = (before.current == null || next != null) && before.linked?.keyId != own.keyId
+        if (!isNeeded || next?.head != null && next.keyId != own.keyId) return
+        changeGroup(channelId) { copy(linked = LinkedKey(own.keyId, own.secret)) }
+
+        val known = if (next?.head != null) next else before.others.find { it.keyId == own.keyId }?.newest
+        if (known?.head == null || known.creatorId == null) return
+        val message = GroupKeyMessage(
+            epoch = known.epoch,
+            keyId = known.keyId,
+            replaces = NO_KEY_ID,
+            allowedIds = known.allowedIds.orEmpty(),
+            creatorId = known.creatorId,
+            senderId = userId,
+            channelId = channelId,
+            head = known.head,
+            wraps = emptyList(),
+        )
+        val group = getGroup(channelId)
+        val context = KeyContext(userId, known.time, now(), userIds = getUserIds(channelId))
+        changeGroup(channelId) { handleGroupShare(group, message, openLinkedKey(group, message), context) }
+    }
+
+    private fun handleGroupMessage(channelId: Long, message: RawMessage, userIds: List<Long>) {
+        val senderId = message.senderId
+        val isKnown = recordOf(channelId).group != null
+        if (isKnown && message.movedIds != null) {
+            return changeGroup(channelId) { handleMoved(this, message.movedIds, userId, userIds) }
+        }
+        val parsed = parseRaw(message) ?: return
+        val bytes = parsed.bytes
+        val linkKey = linkKey
+        val isOwn = senderId == userId
+        if (isKnown && !isOwn && senderId in userIds) changeGroup(channelId) { copy(withPlugin = addId(withPlugin, senderId)) }
+
+        when (parsed.type) {
+            Type.GROUP_KEY, Type.GROUP_SHARE -> handleGroupKeyMessage(channelId, message, userIds)
+            Type.PAIR -> handlePair(channelId, message, bytes, userIds)
+            Type.JOIN -> if (isKnown) handleJoin(channelId, message, bytes, userIds)
+            Type.GROUP_HISTORY -> if (isKnown) handleHistory(channelId, message, bytes)
+            Type.TEXT -> if (isKnown && !isOwn) handleGroupText(channelId, message, bytes)
+            Type.DEVICES -> if (isOwn && linkKey != null) {
+                addLinkedKeys(channelId, openDevicesMessage(bytes, linkKey, userId, channelId))
+            }
+            Type.REQUEST -> handleGroupRequest(channelId, senderId, readRequest(bytes))
+        }
+    }
+
+    private fun handleGroupText(channelId: Long, message: RawMessage, bytes: ByteArray) {
+        val senderId = message.senderId
+        val text = readText(bytes)
+        changeGroup(channelId) { handleUnknownKey(this, text, senderId, getTime(message.id), now()) }
+        val group = getGroup(channelId)
+        val current = group.current ?: return
+        if (senderId !in group.asked || text.keyId != current.keyId || !isReader(group, senderId)) return
+        decryptText(bytes, current, Place(channelId, senderId), message.id)
+        forgetAsked(channelId, senderId)
+    }
+
+    private fun handleGroupRequest(channelId: Long, senderId: Long, request: Request) {
+        val group = getGroup(channelId)
+        val wantedId = toHex(request.id)
+        if (senderId == userId) {
+            if (request.wanted == Wanted.DEVICE_KEY) inBackground(enqueue(channelId) { answerDevice(channelId, wantedId) })
+            return
+        }
+        val isNewest = (group.next?.keyId ?: group.current?.keyId) == wantedId
+        if (request.wanted != Wanted.GROUP_KEY || !isNewest || !isReader(group, senderId)) return
+        changeGroup(channelId) { copy(lacking = addId(lacking, senderId)) }
+    }
+
+    private fun countAnswer(channelId: Long, name: String): Boolean {
+        val requests = recordOf(channelId).requests
+        val count = requests[name]?.count ?: 0
+        if (count >= MAX_REQUESTS) return false
+        change(channelId) { copy(requests = lastOf(requests + (name to Tries(0, count + 1, now())), MAX_TRACKED)) }
+        return true
+    }
+
+    private fun getCopies(channelId: Long): Map<Long, MessageKey> {
+        val group = getGroup(channelId)
+        val userIds = getOtherIds(channelId)
+        if (!isActive(group, userId)) return emptyMap()
+        return getLocks(channelId, group.lacking.filter { it in userIds && isReader(group, it) })
+    }
+
+    private fun getShareName(key: MessageKey, memberId: Long) = "share ${key.keyId} $memberId"
+
+    /** Gives copies to those whose key the sender of the group key didn't know. Members wait for each other, so that only one does it */
+    private fun shareCopies(channelId: Long) {
+        val runtime = getRuntime(channelId)
+        val current = getGroup(channelId).current ?: return
+        val copies = getCopies(channelId)
+        if (runtime.isSharing || copies.isEmpty()) return
+        runtime.isSharing = true
+        val requests = recordOf(channelId).requests
+        // They may not have the key of an answer that they didn't confirm, because somebody else let them in first.
+        // And if they ask again, they couldn't use the copy from this device
+        val isLast = copies.keys.any { isWaiting(channelId, it) || getShareName(current, it) in requests }
+        val turn = current.allowedIds.indexOf(userId) + if (isLast) current.allowedIds.size else 0
+        val sharing = platform.wait(turn * SHARE_DELAY_MS + SETTLE_MS).then {
+            runtime.isSharing = false
+            promises.all(getGroup(channelId).lacking.map { syncDm(it) })
+        }.then { enqueue(channelId) { syncNow(channelId).then { shareNow(channelId) } } }
+        inBackground(sharing)
+    }
+
+    private fun shareNow(channelId: Long): Promise<Unit> {
+        val current = getGroup(channelId).current
+        val wanted = getCopies(channelId)
+        val copies = if (current == null) emptyMap() else wanted.filterKeys { countAnswer(channelId, getShareName(current, it)) }
+        changeGroup(channelId) { copy(lacking = lacking.filter { it !in wanted }) }
+        if (current == null || copies.isEmpty()) return done
+        return save(channelId).then { post(channelId, shareGroupKey(channelId, userId, current, copies)) }
+    }
+
+    /** A linked device asked. It gets the key in one message, and who was let in in another one */
+    private fun answerDevice(channelId: Long, keyId: String): Promise<Unit> {
+        val group = getGroup(channelId)
+        val current = group.current
+        if (group.next != null || current == null || current.keyId != keyId || !countAnswer(channelId, "device $keyId")) return done
+        return save(channelId)
+            .then { postGroupKeys(channelId) }
+            .then { post(channelId, shareGroupKey(channelId, userId, current, emptyMap())) }
+    }
+
+    private fun noteActive(channelId: Long, message: RawMessage) {
+        val isPair = records[channelId]?.group?.pairs?.containsKey(message.senderId) == true
+        if (isPair) changePair(channelId, message.senderId) { copy(active = message.id) }
+    }
+
+    /** Asks to be let in. That has a public key, so whoever lets the user in can lock the group key for them right away */
+    private fun makeJoin(channelId: Long, isWish: Boolean) {
+        val group = getGroup(channelId)
+        val join = group.join
+        val keyId = group.next?.keyId ?: group.current?.keyId ?: group.keys.lastOrNull()?.keyId ?: NO_KEY_ID
+        val pending = createInit(Chat(channelId, userId, 0), null, random)
+        val next = Join(
+            pending = (join?.pending.orEmpty() + pending).takeLast(MAX_JOINS),
+            time = now(),
+            since = join?.since ?: now(),
+            answers = join?.answers.orEmpty(),
+            count = if (isWish) 1 else (join?.count ?: 0) + 1,
+            bytes = createJoin(channelId, userId, keyId, pending.init, getLocks(channelId, getOtherIds(channelId))),
+            keyId = keyId,
+        )
+        changeGroup(channelId) { copy(join = next) }
+    }
+
+    /**
+     * Somebody who was removed doesn't ask by themselves, and neither does a device whose user is already in with another one,
+     * or that doesn't know which chat to ask
+     */
+    private fun shouldJoin(channelId: Long): Boolean {
+        val group = getGroup(channelId)
+        val join = group.join
+        val next = group.next
+        if (group.isUnclear || next?.allowedIds == null || platform.isOff(channelId)) return false
+        if (join != null && join.count >= MAX_JOINS || group.current != null) return false
+        val isIn = isReader(group, userId)
+        // They used a key that this device lost
+        return if (join != null) isIn && next.isLocked && join.keyId != next.keyId else !isIn
+    }
+
+    private fun tidyGroup(channelId: Long, memberIds: List<Long>) {
+        val group = recordOf(channelId).group ?: return
+        val isJoinOver = group.join != null && now() - group.join.time >= MAX_JOIN_MS
+        changeGroup(channelId) {
+            copy(
+                asked = asked.filterKeys { it in memberIds },
+                changes = changes.filterKeys { it in memberIds },
+                join = if (isJoinOver) join?.copy(pending = emptyList(), answers = emptyList()) else join,
+            )
+        }
+        for (memberId in group.pairs.keys) endReplaced(channelId, memberId)
+        if (shouldJoin(channelId)) makeJoin(channelId, false)
     }
 
     private fun syncDm(partnerId: Long): Promise<Unit> {
-        val channelId = platform.getDm(partnerId)
+        val channelId = getDm(partnerId)
         if (channelId == null || records[channelId]?.dm == null || getRuntime(channelId).isSynced) return done
         return enqueue(channelId) { syncNow(channelId) }
     }
 
+    private fun syncDms(partnerIds: List<Long>) = promises.all(partnerIds.map { syncDm(it) })
+
     // Reading the chat
 
     private fun handleDmMessage(channelId: Long, chat: Chat, message: RawMessage) {
-        val parsed = parse(message.text) ?: return
+        val parsed = parseRaw(message) ?: return
         val isOwn = message.senderId == userId
         if (!isOwn && message.senderId != chat.partnerId) return
         if (!isOwn) change(channelId) { copy(hasPlugin = true) }
@@ -381,9 +761,64 @@ class Engine(
             }
         }
 
+    /** Without a list nobody knows who is in, so this looks for the start of the secure chat */
+    private fun isNewGroup(channelId: Long): Boolean {
+        val group = recordOf(channelId).group
+        return isGroup(channelId) && (group == null || getList(group) == null && group.linked == null && !group.isUnclear)
+    }
+
+    /** [isCut]: there are older messages that weren't loaded */
+    private class Start(val messages: List<RawMessage>, val isCut: Boolean)
+
+    private fun fetchStart(channelId: Long, found: List<RawMessage> = emptyList()): Promise<Start> {
+        val oldest = found.firstOrNull()?.id
+        return platform.fetch(channelId, null, PAGE, oldest).then { page ->
+            val older = page.filter { oldest == null || isAfter(oldest, it.id) }.sortedWith { a, b -> compareIds(a.id, b.id) }
+            val messages = older + found
+            val isEncrypted = recordOf(channelId).unknownKeyId != null || messages.any { parseRaw(it) != null }
+            val isDone = older.isEmpty() || page.size < PAGE
+            val isNeeded = isEncrypted ||
+                !isDone && getRuntime(channelId).isSearching && isAfter(messages[0].id, searched[channelId])
+            val isCut = !isDone && messages.size >= MAX_START_MESSAGES
+            if (isDone || isCut || !isNeeded) promises.resolved(Start(messages, isCut)) else fetchStart(channelId, messages)
+        }
+    }
+
+    private fun load(channelId: Long): Promise<List<RawMessage>> {
+        if (!isNewGroup(channelId)) return fetchAll(channelId, recordOf(channelId).cursor)
+        return fetchStart(channelId).map { loaded ->
+            val messages = loaded.messages
+            // Whoever wrote that much could have made the only chat in there
+            val start = if (loaded.isCut) null else findChat(messages, channelId, getUserIds(channelId))
+            getRuntime(channelId).start = start
+            val isEncrypted = messages.any { parseRaw(it)?.type.let { type -> type == Type.TEXT || type == Type.GROUP_KEY } }
+            if (start == null && isEncrypted) changeGroup(channelId) { copy(isSecure = true, isUnclear = true) }
+            messages
+        }
+    }
+
+    /**
+     * A device that doesn't know a group looks for a secure chat in there before the first unencrypted message, because the last
+     * messages can all be unencrypted. That is done once for each group, and after that only for newer messages
+     */
+    private fun search(channelId: Long): Promise<Unit> {
+        val runtime = getRuntime(channelId)
+        val channel = platform.getChannel(channelId)
+        val isKnown = records[channelId]?.group?.isSecure == true
+        if (channel?.isGroup != true || runtime.isSearched || isKnown || platform.isOff(channelId)) return done
+        runtime.isSearching = true
+        return syncNow(channelId).always { runtime.isSearching = false }.then {
+            runtime.isSearched = true
+            val last = channel.lastMessageId
+            if (isSecure(channelId) || last == null || searched[channelId] == last) return@then done
+            searched = searched + (channelId to last)
+            saveAccount()
+        }
+    }
+
     /** Only call this inside of [enqueue] */
     private fun syncNow(channelId: Long): Promise<Unit> {
-        checkRunning()
+        if (isStopped) return fail("Stopped")
         val channel = platform.getChannel(channelId) ?: return done
         val runtime = getRuntime(channelId)
         runtime.isScheduled = false
@@ -394,10 +829,8 @@ class Engine(
         val startedAt = now()
 
         val result = Promise<Unit>(platform.executor)
-        fetchAll(channelId, recordOf(channelId).cursor).then { messages ->
-            // Group keys are locked with the keys of 1:1 chats, so those have to be up to date
-            val senders = if (channel.isGroup) messages.filter { isHidden(it.text) }.map { it.senderId }.distinct() else emptyList()
-            promises.all(senders.map { syncDm(it) }).then {
+        load(channelId).then { messages ->
+            syncDms(getSenders(channelId, channel, messages)).then {
                 checkRunning()
                 handleMessages(channelId, channel, messages, startedAt)
                 finishSync(channelId, wasSecure)
@@ -418,6 +851,17 @@ class Engine(
         return result
     }
 
+    /** Group keys are locked with the keys of 1:1 chats, so those have to be up to date */
+    private fun getSenders(channelId: Long, channel: Channel, messages: List<RawMessage>): List<Long> {
+        val hidden = messages.filter { isHidden(it.text) }
+        return when {
+            !channel.isGroup -> emptyList()
+            // A wish to join shows the keys with all members
+            recordOf(channelId).group?.current == null && hidden.isNotEmpty() -> channel.userIds
+            else -> hidden.map { it.senderId }.distinct()
+        }
+    }
+
     private fun handleMessages(channelId: Long, channel: Channel, messages: List<RawMessage>, startedAt: Long) {
         val runtime = getRuntime(channelId)
         val chat = if (channel.isGroup) null else getChat(channelId, channel.userIds[0])
@@ -435,7 +879,9 @@ class Engine(
                 // Invalid messages change nothing
             }
             change(channelId) { copy(cursor = message.id, active = if (message.senderId == userId) active else message.id) }
+            noteActive(channelId, message)
         }
+        runtime.start = null
         // Those that should be there by now were deleted
         val inFlight = runtime.inFlight.values.iterator()
         while (inFlight.hasNext()) {
@@ -443,6 +889,7 @@ class Engine(
             if (time != null && startedAt - time >= SETTLE_MS) inFlight.remove()
         }
         settleUnknownKey(channelId)
+        if (channel.isGroup) tidyGroup(channelId, channel.userIds)
         runtime.isSynced = true
     }
 
@@ -453,22 +900,22 @@ class Engine(
             records.remove(channelId)
             return done
         }
-        if (record.group?.isSecure == true && !wasSecure) platform.onEvent(channelId, Event.GROUP_SECURED)
-        return save(channelId).then { flush(channelId) }.then { ask(channelId) }
+        val isNew = record.group?.isSecure == true && !wasSecure && record.group.current?.creatorId != userId
+        if (isNew) platform.onEvent(channelId, Event.GROUP_SECURED)
+        return save(channelId).then { flush(channelId) }.then { applyChanges(channelId) }.then {
+            shareCopies(channelId)
+            replaceKey(channelId)
+            ask(channelId)
+        }
     }
 
     /** If the key wasn't in the chat either, only another device of the user can have it */
     private fun settleUnknownKey(channelId: Long) {
         val unknownKeyId = recordOf(channelId).unknownKeyId ?: return
         change(channelId) { copy(unknownKeyId = null) }
-        if (isSecure(channelId) || getKey(channelId, unknownKeyId, now()) != null) return
-        change(channelId) {
-            if (platform.getChannel(channelId)?.isGroup == true) {
-                copy(group = (group ?: GroupChat()).copy(isSecure = true))
-            } else {
-                copy(dm = (dm ?: DmState()).copy(isSecure = true))
-            }
-        }
+        if (isSecure(channelId) || getKeys(channelId, unknownKeyId, now()).isNotEmpty()) return
+        if (!isGroup(channelId)) return change(channelId) { copy(dm = (dm ?: DmState()).copy(isSecure = true)) }
+        changeGroup(channelId) { copy(isSecure = true, isUnclear = true, next = next ?: NextKey(0, unknownKeyId, now(), now())) }
     }
 
     private fun retryLater(channelId: Long) {
@@ -517,82 +964,142 @@ class Engine(
         return result
     }
 
-    private fun flush(channelId: Long): Promise<Unit> {
+    private fun isUnsafe(dm: DmState?, unsafe: List<String>?) =
+        unsafe != null && dm?.session != null && dm.session.keyId in unsafe &&
+            dm.pending == null && dm.ready == null && dm.offer == null && dm.approval == null
+
+    /** The texts of hidden messages that have to be in the chat */
+    private fun getTexts(channelId: Long): List<String> {
         val record = recordOf(channelId)
-        val runtime = getRuntime(channelId)
-        val dm = record.dm
-        if (dm == null) {
-            runtime.failures = 0
-            return done
+        if (record.dm != null) return getOutbox(record.dm).map { toText(it) }
+        val group = record.group ?: return emptyList()
+        val userIds = getOtherIds(channelId)
+        val texts = ArrayList<String>()
+        if (group.join != null && group.join.pending.isNotEmpty() && group.join.messageId == null) texts.add(toText(group.join.bytes))
+        for ((memberId, pair) in group.pairs) {
+            if (memberId in userIds) getOutbox(pair.dm).mapNotNullTo(texts) { toPairText(group, memberId, pair, it) }
         }
-        val isIdle = dm.pending == null && dm.ready == null && dm.offer == null && dm.approval == null
-        if (isIdle && dm.session != null && record.unsafe?.contains(dm.session.keyId) == true) return rotateNow(channelId)
-        return promises.each(getOutbox(dm)) { post(channelId, toText(it)) }.map { runtime.failures = 0 }.recover {
+        return texts
+    }
+
+    private fun toPairText(group: GroupChat, memberId: Long, pair: Pair, bytes: ByteArray): String? {
+        val proofKeyId = getProvenInit(bytes[MAGIC.size].toInt() and 0xff, bytes)?.let { pair.proofs[it] }
+            ?: return createPair(userId, memberId, bytes)
+        // Somebody who was removed since then could have made it
+        val key = if (proofKeyId in group.proofKeys) group.keys.find { it.keyId == proofKeyId } else null
+        return key?.let { createPair(userId, memberId, bytes, it) }
+    }
+
+    private fun flush(channelId: Long): Promise<Unit> {
+        val runtime = getRuntime(channelId)
+        val record = recordOf(channelId)
+        if (isUnsafe(record.dm, record.unsafe)) return rotateNow(channelId)
+        val memberId = record.group?.pairs.orEmpty().entries.find { isUnsafe(it.value.dm, it.value.unsafe) }?.key
+        if (memberId != null) return rotateNow(channelId, memberId)
+        return promises.each(getTexts(channelId)) { post(channelId, it) }.map { runtime.failures = 0 }.recover {
             platform.onError(it)
             if (runtime.failures == 0) platform.onEvent(channelId, Event.FAILED)
             retryLater(channelId)
         }
     }
 
-    private fun changeDm(channelId: Long, change: (DmState, Chat) -> DmState): Promise<Unit> {
+    private fun changeDm(channelId: Long, memberId: Long?, change: (DmState, Chat) -> DmState): Promise<Unit> {
         val channel = platform.getChannel(channelId)
-        check(channel != null && !channel.isGroup) { "Not a DM" }
-        val chat = getChat(channelId, channel.userIds[0])
-        val before = getState(channelId)
+        if (channel == null || channel.isGroup != (memberId != null)) return fail("Not a DM")
+        val partnerId = memberId ?: channel.userIds[0]
+        val chat = if (memberId != null) getPairChat(channelId, memberId) else getChat(channelId, partnerId)
+        val before = getState(channelId, memberId)
         val dm = change(before, chat)
         if (dm === before) return done
-        change(channelId) { copy(dm = dm) }
-        if (dm.session !== before.session) {
-            onEvents(channelId, chat.partnerId, before.session != null, listOf(Event.ESTABLISHED))
-        }
+        setState(channelId, dm, memberId)
+        if (dm.session !== before.session) notifyEvents(channelId, memberId, partnerId, before.session != null, listOf(Event.ESTABLISHED))
         return save(channelId).then { flush(channelId) }
     }
 
-    private fun rotateNow(channelId: Long) = changeDm(channelId) { state, chat -> rotate(state, chat, random) }
+    private fun notifyEvents(channelId: Long, memberId: Long?, partnerId: Long, hadKey: Boolean, events: List<Event>) =
+        if (memberId != null) onPairEvents(channelId, memberId, hadKey, events) else onEvents(channelId, partnerId, hadKey, events)
 
-    private fun rotateIfDue(channelId: Long) = if (shouldRotate(getState(channelId), now())) rotateNow(channelId) else done
+    private fun rotateNow(channelId: Long, memberId: Long? = null) =
+        changeDm(channelId, memberId) { state, chat -> rotate(state, chat, random) }
+
+    private fun rotateIfDue(channelId: Long, memberId: Long? = null) =
+        if (shouldRotate(getState(channelId, memberId), now())) rotateNow(channelId, memberId) else done
 
     /** The chat has to be up to date before the user's decision counts */
-    private fun decide(channelId: Long, change: (DmState, Chat) -> DmState) = promises.start {
-        enqueue(channelId) { syncNow(channelId).then { changeDm(channelId, change) } }
+    private fun decide(channelId: Long, memberId: Long?, change: (DmState, Chat) -> DmState) = promises.start {
+        enqueue(channelId) {
+            syncNow(channelId).then { changeDm(channelId, memberId, change) }.then { applyChanges(channelId) }.map {
+                // Somebody may have waited for the user's answer to get a copy
+                if (memberId != null) shareCopies(channelId)
+            }
+        }
     }
 
     // Asking for what is missing
 
-    private fun getMissing(channelId: Long): List<String> {
+    private fun isForPartner(text: String) = readRequest(fromBase64(text)).wanted != Wanted.DEVICE_KEY
+
+    private fun getMissing(channelId: Long): List<Missing> {
         val record = recordOf(channelId)
-        if (record.dm != null) return getRequests(record.dm)
-        val state = record.group?.state ?: return emptyList()
-        if (state.keyId.isEmpty() || state.session?.canSend == true || userId !in state.memberIds) return emptyList()
-        if (getDmKeys(platform.getChannel(channelId)?.userIds.orEmpty()).isEmpty()) return emptyList()
-        return listOf(createRequest(Wanted.GROUP_KEY, fromHex(state.keyId)))
+        if (record.dm != null) {
+            return getRequests(record.dm).map { Missing(it, isForPartner(it), if (record.hasPlugin) record.active else null) }
+        }
+        val group = record.group?.takeIf { it.isSecure } ?: return emptyList()
+        val userIds = getOtherIds(channelId)
+        val missing = ArrayList<Missing>()
+        for ((memberId, pair) in group.pairs) {
+            if (memberId !in userIds) continue
+            getRequests(pair.dm).mapTo(missing) {
+                Missing(createPair(userId, memberId, fromBase64(it)), isForPartner(it), pair.active)
+            }
+        }
+
+        val next = group.next
+        if (getList(group) == null) {
+            // Another device of the user may know which chat it is
+            if (linkKey == null) return missing
+            val wanted = listOfNotNull(group.linked?.keyId ?: next?.keyId) + group.others.map { it.keyId }
+            return missing + wanted.map { Missing(createRequest(Wanted.DEVICE_KEY, fromHex(it))) }
+        }
+        if (next == null || !isReader(group, userId)) return missing
+        val fromDevice = createRequest(Wanted.DEVICE_KEY, fromHex(next.keyId))
+        val isDeviceAsked = linkKey == null || (record.requests[fromDevice]?.count ?: 0) > 0
+        if (linkKey != null) missing.add(Missing(fromDevice))
+        if (isDeviceAsked && getLocks(channelId, userIds).isNotEmpty()) {
+            missing.add(Missing(createRequest(Wanted.GROUP_KEY, fromHex(next.keyId))))
+        }
+        return missing
     }
 
-    /** Somebody who was active after something was posted should have answered it */
     private fun getDue(channelId: Long): List<String> {
-        val record = recordOf(channelId)
-        return getMissing(channelId).filter { text ->
-            val asked = record.requests[text] ?: return@filter false
-            if (asked.count >= MAX_REQUESTS || now() - asked.time < REQUEST_INTERVAL_MS) return@filter false
-            val isForPartner = record.dm != null && readRequest(fromBase64(text)).wanted != Wanted.DEVICE_KEY
-            !isForPartner || record.hasPlugin && record.active != null && isAfter(record.active, asked.since)
-        }
+        val requests = recordOf(channelId).requests
+        return getMissing(channelId).filter {
+            val tries = requests[it.text]
+            if (tries == null || tries.count >= MAX_REQUESTS || now() - tries.time < REQUEST_INTERVAL_MS) return@filter false
+            !it.isForPartner || it.active != null && isAfter(it.active, tries.since)
+        }.map { it.text }
     }
 
     private fun ask(channelId: Long): Promise<Unit> {
         val record = recordOf(channelId)
-        val added = getMissing(channelId).filter { it !in record.requests }
+        val added = getMissing(channelId).map { it.text }.filter { it !in record.requests }
         if (added.isNotEmpty()) {
-            val all = record.requests + added.associateWith { Asked(record.cursor ?: 0, 0, 0) }
+            val all = record.requests + added.associateWith { Tries(record.cursor ?: 0, 0, 0) }
             change(channelId) { copy(requests = lastOf(all, MAX_TRACKED)) }
         }
         val runtime = getRuntime(channelId)
         if (getDue(channelId).isNotEmpty() && !runtime.isChecking) {
             runtime.isChecking = true
-            val asking = platform.wait(REQUEST_DELAY_MS)
-                .then { enqueue(channelId) { syncNow(channelId).then { askNow(channelId) } } }
-            asking.whenDone({ runtime.isChecking = false }, { runtime.isChecking = false })
-            inBackground(asking)
+            val group = record.group
+            val delay = when {
+                // Linked devices know right away what is missing, and nobody else knows that a copy can't be opened
+                group?.linked != null -> 0
+                group?.next?.isLocked == true -> SETTLE_MS
+                group?.next != null -> GROUP_REQUEST_DELAY_MS
+                else -> REQUEST_DELAY_MS
+            }
+            val asking = platform.wait(delay).then { enqueue(channelId) { syncNow(channelId).then { askNow(channelId) } } }
+            inBackground(asking.always { runtime.isChecking = false })
         }
         return if (added.isEmpty()) done else save(channelId)
     }
@@ -601,14 +1108,18 @@ class Engine(
         val due = getDue(channelId)
         if (due.isEmpty() || isStopped) return done
         // If the partner never got it, it has to be posted again instead
-        val ids = recordOf(channelId).posted.keys.toList()
+        val ids = if (isGroup(channelId)) {
+            getGroup(channelId).pairs.values.filter { it.active != null && getRequests(it.dm).isNotEmpty() }.flatMap { it.posted.keys }
+        } else {
+            recordOf(channelId).posted.keys.toList()
+        }
         return promises.all(ids.map { platform.exists(channelId, it) }).then { exist ->
             val deleted = ids.filterIndexed { i, _ -> !exist[i] }
             if (deleted.isNotEmpty()) return@then repost(channelId, deleted)
             change(channelId) {
                 copy(
-                    requests = requests.mapValues { (text, asked) ->
-                        if (text in due) asked.copy(count = asked.count + 1, time = now()) else asked
+                    requests = requests.mapValues { (text, tries) ->
+                        if (text in due) tries.copy(count = tries.count + 1, time = now()) else tries
                     },
                 )
             }
@@ -617,58 +1128,465 @@ class Engine(
     }
 
     private fun repost(channelId: Long, ids: List<Long>): Promise<Unit> {
+        fun update(dm: DmState, posted: Map<Long, String>) =
+            ids.fold(dm) { state, id -> posted[id]?.let { handleDeleted(state, it) } ?: state }
+
         val record = recordOf(channelId)
-        var dm = record.dm
-        for (id in ids) {
-            val text = record.posted[id]
-            if (dm != null && text != null) dm = handleDeleted(dm, text)
+        if (record.group != null) {
+            changeGroup(channelId) {
+                copy(
+                    pairs = pairs.mapValues { (_, pair) ->
+                        pair.copy(dm = update(pair.dm, pair.posted), posted = pair.posted.filterKeys { it !in ids })
+                    },
+                    join = if (join?.messageId in ids) join?.copy(messageId = null) else join,
+                )
+            }
+        } else {
+            change(channelId) { copy(dm = dm?.let { update(it, posted) }, posted = posted.filterKeys { it !in ids }) }
         }
-        setRecord(channelId, record.copy(posted = record.posted.filterKeys { it !in ids }, dm = dm))
         return save(channelId).then { flush(channelId) }
+    }
+
+    private fun isPostedHere(channelId: Long, messageId: Long): Boolean {
+        val record = records[channelId] ?: return false
+        val group = record.group
+        return messageId in record.posted ||
+            group != null && (group.join?.messageId == messageId || group.pairs.values.any { messageId in it.posted })
     }
 
     // Sending
 
-    private fun count(channelId: Long) = change(channelId) {
-        copy(
-            dm = dm?.copy(messages = dm.messages + 1),
-            group = if (dm != null) group else group?.copy(messages = group.messages + 1),
+    private fun count(channelId: Long, memberId: Long? = null) {
+        if (recordOf(channelId).group != null && memberId == null) return changeGroup(channelId) { copy(messages = messages + 1) }
+        val dm = getState(channelId, memberId)
+        setState(channelId, dm.copy(messages = dm.messages + 1), memberId)
+    }
+
+    private fun isInFlight(channelId: Long, type: Int) = getRuntime(channelId).inFlight.keys.any { parse(it)?.type == type }
+
+    /** Members who have the newest key but are out or not in the Discord group anymore */
+    private fun getLeft(channelId: Long): List<Long> {
+        val group = getGroup(channelId)
+        val userIds = platform.getChannel(channelId)?.userIds ?: return emptyList()
+        if (!isActive(group, userId)) return emptyList()
+        return group.current?.allowedIds.orEmpty().filter { it != userId && (it in group.out || it !in userIds) }
+    }
+
+    /** What the user decided that isn't part of a key yet */
+    private fun getOpenChanges(channelId: Long) = getGroup(channelId).changes.filter { (memberId, change) ->
+        change.keyId == null && (!change.isLetIn || getLock(channelId, memberId) != null)
+    }
+
+    private fun getNewList(channelId: Long, userIds: List<Long>): List<Long>? {
+        val group = getGroup(channelId)
+        val allowed = getAllowed(group, userId, userIds + userId, now()) ?: return null
+        val list = getList(group).orEmpty()
+        // Letting in somebody who is on the list needs a key without them first. Otherwise nobody else could see that it is a new decision
+        return getOpenChanges(channelId).entries.fold(allowed) { ids, (memberId, change) ->
+            if (change.isLetIn && memberId !in list) addId(ids, memberId) else ids.filter { it != memberId }
+        }
+    }
+
+    /** [isStart]: without the key from before. If the user gives up another chat for this one, it has to count here whatever others do */
+    private fun makeGroupKey(channelId: Long, allowedIds: List<Long>, isStart: Boolean = false): Promise<Unit> {
+        val userIds = platform.getChannel(channelId)?.userIds ?: return fail("This chat isn't loaded")
+        if (userIds.size >= MAX_MEMBERS) return fail("Too many members")
+        val runtime = getRuntime(channelId)
+        if (runtime.unseenKeys >= MAX_UNSEEN_POSTS) return fail("The new group key isn't in the chat")
+        runtime.unseenKeys++
+
+        val locks = getLocks(channelId, allowedIds)
+        val group = getGroup(channelId)
+        val replaces = if (isStart) null else getReplaced(group)
+        val created = createGroupKey(channelId, userId, userIds, allowedIds, locks, replaces, random)
+        val session = created.session
+        val ofPairs = ArrayList<Long>()
+        for (memberId in locks.keys) {
+            val dmId = getSecureDm(channelId, memberId)?.id
+            if (dmId == null) {
+                count(channelId, memberId)
+                ofPairs.add(memberId)
+            } else {
+                count(dmId)
+                inBackground(enqueue(dmId) { if (shouldRotate(getState(dmId), now())) rotateNow(dmId) else save(dmId) })
+            }
+        }
+        val isOther = isStart && (group.isUnclear || group.next != null || group.current != null)
+        changeGroup(channelId) { copy(made = (made + session).takeLast(MAX_REQUESTS), restart = if (isOther) session.keyId else null) }
+        // Linked devices can't open the copies for others, so they get it like this
+        val forDevices = linkKey?.let {
+            val key = GroupKey(session.epoch, session.keyId, session.secret, 0)
+            createDevicesMessage(it, userId, channelId, getGroupEntries(listOf(key), session), random)
+        }
+        return save(channelId)
+            .then { post(channelId, created.text) }
+            .then { if (forDevices != null) post(channelId, forDevices) else done }
+            .map {
+                val due = ofPairs.filter { shouldRotate(getState(channelId, it), now()) }
+                if (due.isNotEmpty()) inBackground(enqueue(channelId) { promises.each(due) { rotateIfDue(channelId, it) } })
+            }
+    }
+
+    /**
+     * Nobody who is in could give this device a copy of the newest key, or open one that it makes. Only asking to be let in again
+     * helps. Somebody who didn't confirm an answer may never have used it
+     */
+    private fun isStuck(channelId: Long): Boolean {
+        val group = getGroup(channelId)
+        val usable = getList(group).orEmpty().filter { canFollow(group, it) && !isWaiting(channelId, it) }
+        return group.next != null && getLocks(channelId, usable).isEmpty()
+    }
+
+    private fun settle(channelId: Long) = platform.wait(SETTLE_MS).then { syncNow(channelId) }
+
+    private fun prepareGroup(channelId: Long, attempts: Int = 3): Promise<SendKey> {
+        val userIds = platform.getChannel(channelId)?.userIds
+        check(userIds != null) { "This chat isn't loaded" }
+        return syncDms(userIds).then {
+            val group = getGroup(channelId)
+            val allowed = getNewList(channelId, userIds)
+            if (allowed == null) {
+                val isIn = if (getList(group) != null) isReader(group, userId) else group.linked != null
+                return@then promises.resolved(if (isIn) SendKey.NoCopy else SendKey.NotLetIn)
+            }
+            if (allowed.size == 1) return@then promises.resolved(SendKey.NoMembers)
+            if (isStuck(channelId)) return@then promises.resolved(SendKey.NoCopy)
+            val current = group.current
+            val isDue = now() - group.since >= ROTATE_AFTER_MS || group.messages >= ROTATE_AFTER_MESSAGES
+            val isSame = current != null && allowed.containsAll(current.allowedIds) &&
+                current.memberIds.size == userIds.size + 1 && current.memberIds.containsAll(userIds)
+            if (current != null && group.next == null && !group.isStale && !isDue && isSame && getOpenChanges(channelId).isEmpty()) {
+                return@then promises.resolved(SendKey.Key(current))
+            }
+            check(attempts > 0) { "The new group key isn't in the chat" }
+            (if (isInFlight(channelId, Type.GROUP_KEY)) done else makeGroupKey(channelId, allowed))
+                .then { settle(channelId) }
+                .then { prepareGroup(channelId, attempts - 1) }
+        }
+    }
+
+    /**
+     * The first key of a group, where everybody is in that the user has a key with.
+     * Or a new start for somebody who isn't in, which the others can ask to join
+     */
+    private fun startGroup(channelId: Long, wasSecure: Boolean): Promise<Unit> {
+        val userIds = platform.getChannel(channelId)?.userIds ?: return fail("This chat isn't loaded")
+        return syncDms(userIds).then {
+            val group = getGroup(channelId)
+            if (group.next == null && isReader(group, userId)) return@then prepareGroup(channelId).map { }
+            // Somebody else was faster, so now this is about joining them
+            if (!wasSecure && isSecure(channelId)) return@then done
+            // The others think that the user can read this chat
+            check(canStart(channelId)) { "The user is in this chat already, and can ask to be let in with this device" }
+            getRuntime(channelId).unseenKeys = 0
+            // If there was a secure chat here before, somebody could have been removed from it
+            val allowedIds = if (wasSecure) emptyList() else getLocks(channelId, userIds).keys.toList()
+            makeGroupKey(channelId, listOf(userId) + allowedIds, true).then { settle(channelId) }.map {
+                check(recordOf(channelId).group?.isSecure == true) { "The group key isn't in the chat" }
+            }
+        }
+    }
+
+    /**
+     * Somebody who left or was removed can read until there is a new key, so this doesn't wait for the next message.
+     * Like with copies, only one member does it
+     */
+    private fun replaceKey(channelId: Long) {
+        val runtime = getRuntime(channelId)
+        val left = getLeft(channelId)
+        if (runtime.isReplacing || left.isEmpty()) return
+        runtime.isReplacing = true
+        val turn = getGroup(channelId).current?.allowedIds.orEmpty().filter { it !in left }.indexOf(userId)
+        // Linked devices have the same turn
+        val delay = turn * SHARE_DELAY_MS + SETTLE_MS + if (linkKey != null) (random(1)[0].toInt() and 0xff) * 10L else 0
+        val replacing = platform.wait(delay).then { enqueue(channelId) { syncNow(channelId).then { replaceNow(channelId) } } }
+        inBackground(replacing.always { runtime.isReplacing = false })
+    }
+
+    private fun replaceNow(channelId: Long): Promise<Unit> {
+        val allowed = platform.getChannel(channelId)?.let { getNewList(channelId, it.userIds) }
+        val isMade = isInFlight(channelId, Type.GROUP_KEY) || getRuntime(channelId).unseenKeys >= MAX_UNSEEN_POSTS
+        return if (allowed == null || getLeft(channelId).isEmpty() || isMade) done else makeGroupKey(channelId, allowed)
+    }
+
+    /** Members that somebody else let in, and that the user has no key with yet */
+    private fun getStrangers(channelId: Long): List<Long> {
+        val userIds = getOtherIds(channelId)
+        val group = getGroup(channelId)
+        val current = group.current
+        if (current == null || !isActive(group, userId) || current.keyId !in group.proofKeys) return emptyList()
+
+        fun isBusy(memberId: Long): Boolean {
+            val pair = group.pairs[memberId] ?: return false
+            val dm = pair.dm
+            if (pair.waiting != null || dm.offer != null || dm.ready != null) return true
+            val proofKeyId = dm.pending?.takeIf { isFresh(it.base) }?.let { pair.proofs[toHex(hashInit(it.init))] }
+            return proofKeyId != null && proofKeyId in group.proofKeys && now() - pair.startedAt < RESTART_MS
+        }
+        val strangers = current.allowedIds.filter {
+            it in userIds && isReader(group, it) && getMemberKey(channelId, it) == null && getSecureDm(channelId, it) == null
+        }
+        val free = strangers.filter { !isBusy(it) }
+        return free.take(maxOf(MAX_INTRODUCTIONS - strangers.size + free.size, 0))
+    }
+
+    private fun introduce(channelId: Long): Promise<Unit> {
+        val keyId = getGroup(channelId).current?.keyId
+        val strangers = getStrangers(channelId)
+        if (keyId == null || strangers.isEmpty()) return done
+        for (memberId in strangers) {
+            val dm = start(getState(channelId, memberId), getPairChat(channelId, memberId), random)
+            val init = dm.pending?.init ?: continue
+            changePair(channelId, memberId) {
+                copy(dm = dm, startedAt = now(), proofs = lastOf(proofs + (toHex(hashInit(init)) to keyId), MAX_PROOFS))
+            }
+        }
+        return save(channelId).then { flush(channelId) }
+    }
+
+    private fun shareHistory(channelId: Long): Promise<Unit> {
+        val group = getGroup(channelId)
+        val current = group.current
+        if (current == null || !isActive(group, userId) || isInFlight(channelId, Type.GROUP_HISTORY)) return done
+        for ((memberId, change) in group.changes) {
+            if (change.keyId != current.keyId || !change.withHistory || change.isShared) continue
+            val lock = getLock(channelId, memberId) ?: continue
+            val older = group.keys.filter { it.until != 0L }
+            if (older.isEmpty() || !countAnswer(channelId, "history $memberId ${current.keyId}")) {
+                changeGroup(channelId) { copy(changes = changes + (memberId to change.copy(isShared = true))) }
+                return save(channelId).then { shareHistory(channelId) }
+            }
+            return save(channelId).then { post(channelId, createHistory(channelId, userId, memberId, lock, older, random)) }
+        }
+        return done
+    }
+
+    /** Makes what the user decided about members part of the chat, also if somebody else made a key that doesn't know about it */
+    private fun applyChanges(channelId: Long): Promise<Unit> {
+        val channel = platform.getChannel(channelId)?.takeIf { it.isGroup } ?: return done
+        if (getGroup(channelId).changes.isEmpty() || isInFlight(channelId, Type.GROUP_KEY)) return done
+        val allowed = getNewList(channelId, channel.userIds)
+        val applying = if (getOpenChanges(channelId).isEmpty()) {
+            shareHistory(channelId)
+        } else {
+            if (allowed == null || isStuck(channelId) || getRuntime(channelId).unseenKeys >= MAX_UNSEEN_POSTS) return done
+            makeGroupKey(channelId, allowed)
+        }
+        return applying.recover {
+            platform.onError(it)
+            retryLater(channelId)
+        }
+    }
+
+    private fun decideMember(channelId: Long, memberId: Long, getChange: () -> Change) = promises.start {
+        syncDms(getOtherIds(channelId)).then {
+            enqueue(channelId) {
+                syncNow(channelId).then {
+                    check(isActive(getGroup(channelId), userId)) { "The user isn't in this group" }
+                    val change = getChange()
+                    getRuntime(channelId).unseenKeys = 0
+                    changeGroup(channelId) { copy(changes = changes + (memberId to change)) }
+                    save(channelId).then { flush(channelId) }.then { applyChanges(channelId) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Whether letting them in makes a new key with the one in their wish. Also if an exchange with them was started,
+     * because without a group key they can't answer that
+     */
+    private fun needsNewKey(channelId: Long, memberId: Long): Boolean {
+        val asked = getGroup(channelId).asked[memberId] ?: return false
+        if (!asked.hasKey) return true
+        return getLock(channelId, memberId) == null && getSecureDm(channelId, memberId) == null &&
+            getState(channelId, memberId).offer == null
+    }
+
+    /**
+     * Nobody has to be online for this: the wish to join has a public key, and the answer to it is enough to lock the group key.
+     * [wish] is the one that the user saw, because another one could come from somebody else
+     */
+    fun letIn(channelId: Long, memberId: Long, withHistory: Boolean, wish: String? = null): Promise<Unit> {
+        val seen = wish ?: getGroup(channelId).asked[memberId]?.hash
+        return decideMember(channelId, memberId) {
+            val asked = getGroup(channelId).asked[memberId]
+            check(asked?.hash == seen) { "They asked again in the meantime" }
+            if (asked?.hasDmKey == true) {
+                // They don't use the one that the user let in instead
+                changePair(channelId, memberId) { copy(replacesDm = null) }
+            } else if (asked != null && needsNewKey(channelId, memberId)) {
+                val chat = getPairChat(channelId, memberId)
+                val message = RawMessage(asked.messageId, memberId, toText(asked.init))
+                var state = handle(getState(channelId, memberId), chat, message, now(), random).state
+                val offer = state.offer
+                if (offer is Offer.New && offer.hash == asked.hash) state = accept(state, chat, offer, now(), random)
+                changePair(channelId, memberId) { copy(dm = state, replacesDm = getDmKeyId(memberId)) }
+            }
+            checkNotNull(getLock(channelId, memberId)) { "There is no key with this member" }
+            Change(isLetIn = true, withHistory = withHistory)
+        }
+    }
+
+    // What the user sees
+
+    private fun getExchange(channelId: Long, memberId: Long): Exchange? {
+        val secure = getSecureDm(channelId, memberId)
+        if (secure != null) return Exchange(secure.id, null, secure.dm)
+        return recordOf(channelId).group?.pairs?.get(memberId)?.let { Exchange(channelId, memberId, it.dm) }
+    }
+
+    /** Codes are only about the key that group keys are locked with. It can be a newer one than that of the session, until they confirm it */
+    private fun canCompare(channelId: Long, memberId: Long): Boolean {
+        val keyId = getExchange(channelId, memberId)?.dm?.session?.keyId
+        return keyId != null && getLock(channelId, memberId)?.keyId == keyId
+    }
+
+    /** Somebody else could pretend to be them with a new key */
+    private fun hadKey(channelId: Long, memberId: Long) =
+        listOf(getDm(memberId)?.let { records[it]?.dm }, getState(channelId, memberId)).any {
+            it != null && (it.session != null || it.history.isNotEmpty() || it.replies.isNotEmpty())
+        }
+
+    private fun getMemberState(channelId: Long, memberId: Long): MemberState {
+        val group = getGroup(channelId)
+        val change = group.changes[memberId]
+        val asked = group.asked[memberId]
+        val isIn = isReader(group, memberId)
+        return when {
+            change != null && change.keyId == null -> if (change.isLetIn) MemberState.JOINING else MemberState.LEAVING
+            asked != null && !asked.isIgnored ->
+                if (needsNewKey(channelId, memberId) && hadKey(channelId, memberId)) MemberState.ASKS_AGAIN else MemberState.ASKS
+            // If it's stale, somebody else may still have the group key
+            isIn && group.next != null && !(group.current != null && canFollow(group, memberId)) -> MemberState.LISTED
+            isIn -> {
+                val isVerified = canCompare(channelId, memberId) && getExchange(channelId, memberId)?.dm?.isVerified == true
+                if (!group.isStale && isVerified) MemberState.VERIFIED else MemberState.IN
+            }
+            asked != null -> MemberState.IGNORED
+            memberId in group.withPlugin || getLock(channelId, memberId) != null ||
+                getDm(memberId)?.let { records[it]?.hasPlugin } == true -> MemberState.PLUGIN
+            else -> MemberState.NONE
+        }
+    }
+
+    /** They didn't confirm the answer to their wish to join yet */
+    private fun isWaiting(channelId: Long, memberId: Long): Boolean {
+        val keyId = getLock(channelId, memberId)?.keyId ?: return false
+        return getExchange(channelId, memberId)?.dm?.replies.orEmpty().values.any { it.isMine && it.session.keyId == keyId }
+    }
+
+    private fun getGroupState(channelId: Long): GroupState {
+        val group = getGroup(channelId)
+        val next = group.next
+        // They may still be finishing an exchange
+        val canWait = group.current != null && next != null && now() - next.since < COPY_WAIT_MS
+        return when {
+            !group.isSecure -> GroupState.NONE
+            getList(group) == null ->
+                if (group.linked != null) GroupState.NO_COPY else if (group.isUnclear) GroupState.OUT else GroupState.LOST
+            !isReader(group, userId) -> if (group.current != null) GroupState.REMOVED else GroupState.OUT
+            next == null -> GroupState.IN
+            else -> if (canWait || !isStuck(channelId)) GroupState.NO_COPY else GroupState.LOST
+        }
+    }
+
+    /** Whoever has the key for this device may never be online again, so the user doesn't have to wait for it */
+    private fun canAsk(channelId: Long): Boolean {
+        val next = getGroup(channelId).next
+        return when (getGroupState(channelId)) {
+            GroupState.OUT, GroupState.REMOVED, GroupState.LOST -> true
+            GroupState.NO_COPY -> next?.allowedIds != null && now() - next.since >= ASK_AGAIN_MS
+            else -> false
+        }
+    }
+
+    /**
+     * Somebody who is in one of the chats already would only make one that the others don't see,
+     * unless nobody in there has the key anymore
+     */
+    private fun canStart(channelId: Long): Boolean {
+        val group = getGroup(channelId)
+        val isIn = isReader(group, userId) || getOthers(channelId).any { userId in it.allowedIds }
+        return !isIn || !isActive(group, userId) && group.join != null && now() - group.join.since >= NO_ANSWER_MS
+    }
+
+    private fun getOthers(channelId: Long): List<OtherChat> {
+        val group = getGroup(channelId)
+        val userIds = getUserIds(channelId)
+
+        // Nobody else is in the one that the user only started
+        fun isLeft(chat: OtherChat) = chat.allowedIds.size == 1 && group.keys.any { it.keyId == chat.keyId }
+        return group.others.filter { it.makerId in userIds && !isReader(group, it.makerId) && !isLeft(it) }
+    }
+
+    fun getGroupView(channelId: Long): GroupView {
+        val group = getGroup(channelId)
+        val userIds = getOtherIds(channelId)
+        return GroupView(
+            state = getGroupState(channelId),
+            canAsk = canAsk(channelId),
+            hasAsked = group.join?.pending.orEmpty().isNotEmpty(),
+            hasChat = getList(group) != null,
+            canStart = canStart(channelId),
+            others = getOthers(channelId).map { chat ->
+                OtherView(chat.keyId, chat.makerId, chat.allowedIds.filter { it == userId || it in userIds })
+            },
+            members = userIds.map { id ->
+                val key = getMemberKey(channelId, id)
+                Member(
+                    id = id,
+                    state = getMemberState(channelId, id),
+                    exchange = getExchange(channelId, id),
+                    canLetIn = isActive(group, userId) && (needsNewKey(channelId, id) || getLock(channelId, id) != null),
+                    wish = group.asked[id]?.hash,
+                    isWaiting = isWaiting(channelId, id),
+                    isConnected = key != null,
+                    isUnsafe = key?.isUnsafe == true,
+                    canCompare = canCompare(channelId, id),
+                )
+            },
         )
     }
 
-    private fun getReadyGroupKey(channelId: Long, userIds: List<Long>): GroupSession? {
-        val group = recordOf(channelId).group ?: return null
-        val isDue = now() - group.since >= ROTATE_AFTER_MS || group.messages >= ROTATE_AFTER_MESSAGES
-        return if (group.isStale || isDue) null else getGroupSendKey(group.state, userIds + userId)
+    fun getAttention(channelId: Long): Attention {
+        val record = recordOf(channelId)
+        val group = record.group ?: return Attention(0, record.dm?.offer != null)
+        val userIds = getOtherIds(channelId)
+        val waiting = userIds.count { id ->
+            val asked = group.asked[id]
+            val change = group.changes[id]
+            asked != null && !asked.isIgnored && !(change != null && change.keyId == null)
+        }
+        val hasWarning = group.isSecure && userIds.any { getExchange(channelId, it)?.dm?.offer != null }
+        return Attention(if (isActive(group, userId)) waiting else 0, hasWarning)
     }
 
-    private fun prepareGroup(channelId: Long, attempts: Int = 3): Promise<SendKey> {
-        val userIds = platform.getChannel(channelId)?.userIds ?: return fail("This chat isn't loaded").then { promises.resolved(SendKey.Blocked) }
-        val ready = getReadyGroupKey(channelId, userIds)
-        if (ready != null) return promises.resolved(SendKey.Key(ready))
-        check(attempts > 0) { "The new group key isn't in the chat" }
-        check(userIds.size < MAX_MEMBERS) { "Too many members" }
-
-        return promises.all(userIds.map { syncDm(it) }).then {
-            val dmKeys = getDmKeys(userIds)
-            if (dmKeys.isEmpty()) return@then promises.resolved(SendKey.NoMembers)
-            for (member in dmKeys.keys) {
-                val dm = platform.getDm(member) ?: continue
-                count(dm)
-                inBackground(enqueue(dm) { if (shouldRotate(getState(dm), now())) rotateNow(dm) else save(dm) })
-            }
-
-            val created = createGroupKey(channelId, userId, userIds, dmKeys, recordOf(channelId).group?.state, random)
-            change(channelId) {
-                val before = group ?: GroupChat()
-                copy(group = before.copy(made = (before.made + created.session).takeLast(MAX_REQUESTS)))
-            }
-            save(channelId)
-                .then { post(channelId, created.text) }
-                .then { platform.wait(SETTLE_MS) }
-                .then { syncNow(channelId) }
-                .then { prepareGroup(channelId, attempts - 1) }
+    /** Finds what came in chats that this device doesn't know yet, for example a group that was encrypted while Discord was closed */
+    private fun checkNewChats(): Promise<Unit> {
+        val oldest = toSnowflake(now() - NEW_CHAT_MS)
+        val since = checked?.takeIf { isAfter(it, oldest) } ?: oldest
+        val found = LinkedHashMap<Long, Long>()
+        for (id in platform.getChannelIds()) {
+            val last = platform.getChannel(id)?.lastMessageId ?: continue
+            if (!records.containsKey(id) && isAfter(last, since) && live[id] != last) found[id] = last
+            if (found.size == MAX_NEW_CHATS) break
         }
+        if (found.isEmpty() || isStopped) return done
+        val newest = found.values.fold(since) { id, last -> if (isAfter(last, id)) last else id }
+        return promises.each(found.keys.toList()) { id -> syncSoon(id).then { platform.wait(SETTLE_MS) } }.then {
+            if (isStopped) return@then done
+            checked = newest
+            saveAccount()
+        }
+    }
+
+    /** Whether somebody writes with a key that this device should have */
+    private fun isNewKey(record: ChatRecord, text: String): Boolean {
+        val message = readTextKey(text) ?: return false
+        if (record.dm != null) return record.dm.replies.values.any { it.session.keyId == message.keyId }
+        val current = record.group?.current ?: return false
+        return message.epoch > current.epoch && message.keyId !in record.group.seen
     }
 
     /** The key to send with. It makes sure that the chat is up to date, and starts a new exchange if it is time for one */
@@ -679,30 +1597,38 @@ class Engine(
             check(!isSecure(channelId)) { "This chat isn't loaded" }
             return@start promises.resolved(SendKey.None)
         }
-        if (!records.containsKey(channelId) && !runtime.isScheduled && !runtime.isSyncing) {
+        val mustSearch = channel.isGroup && !runtime.isSearched && !isSecure(channelId) && !platform.isOff(channelId)
+        if (!records.containsKey(channelId) && !mustSearch && !runtime.isScheduled && !runtime.isSyncing) {
             return@start promises.resolved(SendKey.None)
         }
         enqueue(channelId) {
-            (if (runtime.isSynced && !runtime.isScheduled) done else syncNow(channelId)).then {
-                when {
-                    !channel.isGroup -> promises.resolved(getSendKey(getState(channelId)))
-                    recordOf(channelId).group?.isSecure == true -> prepareGroup(channelId)
-                    else -> promises.resolved(SendKey.None)
+            (if (mustSearch) search(channelId) else done)
+                .then { if (runtime.isSynced && !runtime.isScheduled) done else syncNow(channelId) }
+                .then {
+                    if (!channel.isGroup) return@then promises.resolved(getSendKey(getState(channelId)))
+                    runtime.unseenKeys = 0
+                    if (recordOf(channelId).group?.isSecure == true) prepareGroup(channelId) else promises.resolved(SendKey.None)
+                }.map { key ->
+                    checkRunning()
+                    // The message doesn't have to wait for this
+                    if (key is SendKey.Key) keepUp(channelId, channel.isGroup)
+                    key
                 }
-            }.then { key ->
-                checkRunning()
-                val isDue = !channel.isGroup && key is SendKey.Key && shouldRotate(getState(channelId), now())
-                // The message doesn't have to wait for this
-                if (isDue) inBackground(enqueue(channelId) { rotateIfDue(channelId) })
-                promises.resolved(key)
-            }
+        }
+    }
+
+    private fun keepUp(channelId: Long, isGroup: Boolean) {
+        if (isGroup) {
+            if (getStrangers(channelId).isNotEmpty()) inBackground(enqueue(channelId) { introduce(channelId) })
+        } else if (shouldRotate(getState(channelId), now())) {
+            inBackground(enqueue(channelId) { rotateIfDue(channelId) })
         }
     }
 
     private fun countSent(channelId: Long) = inBackground(
         promises.start {
             count(channelId)
-            save(channelId)
+            enqueue(channelId) { save(channelId) }
         },
     )
 
@@ -719,11 +1645,15 @@ class Engine(
 
     // Reading messages
 
-    private fun getKey(channelId: Long, keyId: String, time: Long): FoundKey? {
+    /**
+     * What members shared can be wrong, so there can be several keys with one id. First the one that a message was decrypted with.
+     * [time] is when the message was sent or last edited
+     */
+    private fun getKeys(channelId: Long, keyId: String, time: Long): List<ReadKey> {
         val record = recordOf(channelId)
-        if (record.dm != null) return findKey(record.dm, keyId, time)
-        val key = record.group?.keys?.find { it.keyId == keyId } ?: return null
-        return FoundKey(key, key.until > 0 && time > key.until + WRONG_TIME_MS)
+        if (record.dm != null) return listOfNotNull(findKey(record.dm, keyId, time)?.let { ReadKey(it.key, it.isOutdated) })
+        val (first, others) = record.group?.keys.orEmpty().filter { it.keyId == keyId }.partition { it.secret in proven }
+        return (first + others).map { ReadKey(it, it.until > 0 && time > it.until + WRONG_TIME_MS, it.sharedBy) }
     }
 
     /** [time] is when it was sent or last edited. Returns null if the text isn't a message of this version */
@@ -733,20 +1663,32 @@ class Engine(
         if (parsed.type != Type.TEXT) return ReadResult.Failed(Problem.NEWER)
         return try {
             val sealed = readText(parsed.bytes)
-            val found = getKey(channelId, sealed.keyId, time) ?: return ReadResult.Failed(Problem.MISSING)
-            val result = decryptText(parsed.bytes, found.key, Place(channelId, message.senderId), message.id)
-            ReadResult.Text(
-                text = result.text,
-                time = result.time,
-                epoch = sealed.epoch,
-                keyId = sealed.keyId,
-                isOutdated = found.isOutdated,
-                isWrongTime = time - result.time > WRONG_TIME_MS || result.time - time > WRONG_TIME_MS,
-                isCopy = isCopy(toHex(sealed.sealed.copyOf(NONCE_BYTES)), message),
-            )
+            val keys = getKeys(channelId, sealed.keyId, time)
+            if (keys.isEmpty()) return ReadResult.Failed(Problem.MISSING)
+            for (found in keys) {
+                val result = tryDecrypt(parsed.bytes, found.key, Place(channelId, message.senderId), message.id) ?: continue
+                if (found.sharedBy != null) proven.add(found.key.secret)
+                return ReadResult.Text(
+                    text = result.text,
+                    time = result.time,
+                    epoch = sealed.epoch,
+                    keyId = sealed.keyId,
+                    isOutdated = found.isOutdated,
+                    isWrongTime = time - result.time > WRONG_TIME_MS || result.time - time > WRONG_TIME_MS,
+                    isCopy = isCopy(toHex(sealed.sealed.copyOf(NONCE_BYTES)), message),
+                    sharedBy = found.sharedBy,
+                )
+            }
+            ReadResult.Failed(Problem.INVALID)
         } catch (_: Exception) {
             ReadResult.Failed(Problem.INVALID)
         }
+    }
+
+    private fun tryDecrypt(bytes: ByteArray, key: MessageKey, place: Place, messageId: Long) = try {
+        decryptText(bytes, key, place, messageId)
+    } catch (_: Exception) {
+        null
     }
 
     private fun isCopy(nonce: String, message: RawMessage) = synchronized(nonces) {
@@ -760,8 +1702,8 @@ class Engine(
     /** [head] are the first bytes of the file. Returns null if it isn't of this version */
     fun openFile(channelId: Long, senderId: Long, head: ByteArray, time: Long): OpenedFile? {
         val header = readFileHeader(head) ?: return null
-        val found = getKey(channelId, header.keyId, time) ?: return OpenedFile(null, header.epoch, false)
-        return OpenedFile(startFile(found.key, Place(channelId, senderId)), header.epoch, found.isOutdated)
+        val found = getKeys(channelId, header.keyId, time).firstOrNull() ?: return OpenedFile(null, header.epoch, false, null)
+        return OpenedFile(startFile(found.key, Place(channelId, senderId)), header.epoch, found.isOutdated, found.sharedBy)
     }
 
     /** Whether an unencrypted message of this time should have been encrypted */
@@ -774,9 +1716,11 @@ class Engine(
 
     val hasLinkKey get() = linkKey != null
 
+    private fun saveAccount() = platform.saveAccount(Account(linkKey, checked, searched))
+
     private fun setLinkKey(key: ByteArray): Promise<Unit> {
         linkKey = key
-        return platform.saveLinkKey(key)
+        return saveAccount()
     }
 
     /** Makes sure that there is a key for the user's devices */
@@ -784,35 +1728,48 @@ class Engine(
 
     /** Without some old keys if it is for QR codes, because those have to be scanned quickly */
     fun getTransfer(isForQr: Boolean = false): Promise<Transfer> = promises.start {
-        val chats = getTransferChats()
+        val chats = records.entries.flatMap { (channelId, record) -> getTransferChats(channelId, record) }
         val count = if (isForQr && chats.isNotEmpty()) maxOf(MAX_QR_KEYS / chats.size, 1) else Int.MAX_VALUE
         val limited = chats.map { TransferChat(it.channelId, it.partnerId, it.entries.takeLast(count)) }
         promises.resolved(Transfer(linkKey, userId, now(), limited))
     }
 
-    private fun getTransferChats(): List<TransferChat> {
-        val chats = ArrayList<TransferChat>()
-        for ((channelId, record) in records) {
-            if (record.dm?.isSecure == true) {
-                val partnerId = platform.getChannel(channelId)?.userIds?.firstOrNull() ?: continue
-                chats.add(TransferChat(channelId, partnerId, getEntries(record.dm)))
-            } else if (record.group?.isSecure == true) {
-                chats.add(TransferChat(channelId, 0, record.group.keys.map { toEntry(it) }))
-            }
+    private fun getTransferChats(channelId: Long, record: ChatRecord): List<TransferChat> {
+        if (record.dm?.isSecure == true) {
+            val partnerId = platform.getChannel(channelId)?.userIds?.firstOrNull() ?: record.partnerId ?: return emptyList()
+            return listOf(TransferChat(channelId, partnerId, getEntries(record.dm)))
         }
-        return chats
+        val group = record.group?.takeIf { it.isSecure } ?: return emptyList()
+        val entries = getGroupEntries(group.keys, if (group.next == null) group.current else null)
+        val pairs = group.pairs.filterValues { it.dm.isSecure }.map { (partnerId, pair) ->
+            TransferChat(channelId, partnerId, getEntries(pair.dm))
+        }
+        return listOf(TransferChat(channelId, 0, entries)) + pairs
     }
 
-    private fun toEntry(key: GroupKey): Entry {
-        val until = if (key.until == 0L) now() else key.until
-        return Entry(EntryKind.READ_ONLY, false, key.epoch, key.keyId, NO_KEY_ID, until, key.secret)
+    private fun toEntry(key: GroupKey) = Entry(
+        kind = EntryKind.READ_ONLY,
+        isVerified = false,
+        epoch = key.epoch,
+        keyId = key.keyId,
+        previous = NO_KEY_ID,
+        until = if (key.until == 0L) now() else key.until,
+        secret = key.secret,
+        isShared = key.sharedBy != null,
+    )
+
+    /** [current] is only for devices that can send with it */
+    private fun getGroupEntries(keys: List<GroupKey>, current: GroupSession?): List<Entry> {
+        val readable = keys.map { toEntry(it) }
+        if (current == null) return readable
+        return readable + Entry(EntryKind.GROUP, false, current.epoch, current.keyId, NO_KEY_ID, 0, current.key)
     }
 
     private fun postGroupKeys(channelId: Long): Promise<Unit> {
-        val keys = recordOf(channelId).group?.keys.orEmpty()
+        val group = getGroup(channelId)
         val linkKey = linkKey
-        if (keys.isEmpty() || linkKey == null) return done
-        val entries = keys.takeLast(MAX_ENTRIES).map { toEntry(it) }
+        if (group.keys.isEmpty() || linkKey == null) return done
+        val entries = getGroupEntries(group.keys, if (group.next == null) group.current else null).takeLast(MAX_ENTRIES)
         return post(channelId, createDevicesMessage(linkKey, userId, channelId, entries, random))
     }
 
@@ -824,58 +1781,66 @@ class Engine(
             .then { promises.all(transfer.chats.map { enqueue(it.channelId) { importChat(transfer, it, isBackup) } }) }
             .map {
                 if (!isBackup) shareOthers(transfer)
-                for (chat in transfer.chats) {
-                    if (chat.partnerId == 0L) continue
-                    inBackground(
-                        syncSoon(chat.channelId).then {
-                            if (getState(chat.channelId).isRestored) enqueue(chat.channelId) { rotateIfDue(chat.channelId) } else done
-                        },
-                    )
+                // A key from a backup is replaced right away
+                for (channelId in transfer.chats.map { it.channelId }.distinct()) {
+                    inBackground(syncSoon(channelId).then { rotateRestored(channelId) })
                 }
             }
     }
 
+    private fun rotateRestored(channelId: Long): Promise<Unit> {
+        val memberIds = if (isGroup(channelId)) getGroup(channelId).pairs.keys.toList() else listOf(null)
+        return promises.each(memberIds.filter { getState(channelId, it).isRestored }) { memberId ->
+            enqueue(channelId) { rotateIfDue(channelId, memberId) }
+        }.map { }
+    }
+
     private fun importChat(transfer: Transfer, chat: TransferChat, isBackup: Boolean): Promise<Unit> {
         val channelId = chat.channelId
+        val partnerId = chat.partnerId
         // What came before is part of the transfer. The other device's clock can be ahead, and then messages would be skipped
         val until = toSnowflake(minOf(transfer.time, now()))
         val last = platform.getChannel(channelId)?.lastMessageId
-        if (!records.containsKey(channelId)) {
-            change(channelId) { copy(cursor = if (last != null && isAfter(until, last)) last else until) }
-        }
-        if (chat.partnerId == 0L) {
-            change(channelId) {
-                copy(group = addGroupKeys(group ?: GroupChat(), chat.entries.map { toGroupKey(it) }).copy(isStale = true))
+        val cursor = if (last != null && isAfter(until, last)) last else until
+        val isNew = !records.containsKey(channelId)
+        if (isNew) change(channelId) { copy(cursor = cursor) }
+        if (partnerId == 0L) {
+            // Who wants to join isn't part of it
+            if (isNew && !isBackup) {
+                change(channelId) {
+                    copy(cursor = toSnowflake(getTime(cursor) - CATCH_UP_MS), group = GroupChat(importedUntil = cursor))
+                }
             }
+            // An old backup would bring back an old key
+            addLinkedKeys(channelId, if (isBackup) chat.entries.filter { it.kind != EntryKind.GROUP } else chat.entries)
         } else {
-            val before = getState(channelId)
+            val memberId = if (isPairOf(transfer, chat)) partnerId else null
+            val before = getState(channelId, memberId)
             val result = if (isBackup) {
                 restoreBackup(before, chat.entries, transfer.time, now())
             } else {
                 handleDeviceKeys(before, chat.entries, transfer.time, now())
             }
-            change(channelId) { copy(dm = result.state) }
-            onEvents(channelId, chat.partnerId, before.session != null, result.events)
+            setState(channelId, result.state, memberId)
+            if (memberId == null) change(channelId) { copy(partnerId = partnerId) }
+            notifyEvents(channelId, memberId, partnerId, before.session != null, result.events)
         }
         return save(channelId)
     }
 
     /** Gives the other device the keys that only this one has */
     private fun shareOthers(transfer: Transfer) {
-        val known = transfer.chats.associate { chat -> chat.channelId to chat.entries.map { it.keyId } }
+        val known = transfer.chats.flatMap { chat -> chat.entries.map { chat.channelId to it.keyId } }.toSet()
         for ((channelId, record) in records) {
-            val keyIds = record.dm?.let { dm -> getEntries(dm).map { it.keyId } }.orEmpty() +
-                record.group?.keys.orEmpty().map { it.keyId }
-            if (keyIds.all { it in known[channelId].orEmpty() }) continue
-            inBackground(
-                enqueue(channelId) {
-                    if (recordOf(channelId).dm == null) {
-                        postGroupKeys(channelId)
-                    } else {
-                        changeDm(channelId) { state, chat -> shareKeys(state, chat, random) }
-                    }
-                },
+            fun isMissing(keys: List<MessageKey>) = keys.any { (channelId to it.keyId) !in known }
+
+            fun share(memberId: Long?) = inBackground(
+                enqueue(channelId) { changeDm(channelId, memberId) { state, chat -> shareKeys(state, chat, random) } },
             )
+            if (record.dm != null && isMissing(getEntries(record.dm))) share(null)
+            val group = record.group ?: continue
+            if (isMissing(group.keys)) inBackground(enqueue(channelId) { postGroupKeys(channelId) })
+            for ((memberId, pair) in group.pairs) if (isMissing(getEntries(pair.dm))) share(memberId)
         }
     }
 
@@ -885,7 +1850,12 @@ class Engine(
             promises.all(
                 records.keys.toList().map { channelId ->
                     enqueue(channelId) {
-                        change(channelId) { copy(group = group?.copy(isStale = true), unsafe = getKeyIds(dm) ?: unsafe) }
+                        if (getState(channelId).session != null) change(channelId) { copy(unsafe = getKeyIds(dm)) }
+                        if (recordOf(channelId).group != null) {
+                            changeGroup(channelId) {
+                                copy(isStale = true, pairs = pairs.mapValues { (_, pair) -> pair.copy(unsafe = getKeyIds(pair.dm)) })
+                            }
+                        }
                         save(channelId).then { flush(channelId) }
                     }
                 },
@@ -904,13 +1874,19 @@ class Engine(
     fun onShown(channelId: Long, messages: List<RawMessage>) = inBackground(
         promises.start {
             val channel = platform.getChannel(channelId)
-            if (channel != null && !isSecure(channelId)) findUnknownKey(channelId, channel, messages)
+            if (channel != null && !isSecure(channelId)) checkShown(channelId, channel, messages)
             done
         },
     )
 
-    private fun findUnknownKey(channelId: Long, channel: Channel, messages: List<RawMessage>) {
-        val unknownKeyId = messages.mapNotNull { getTextKeyId(it.text) }.find { getKey(channelId, it, now()) == null } ?: return
+    private fun checkShown(channelId: Long, channel: Channel, messages: List<RawMessage>) {
+        val runtime = getRuntime(channelId)
+        if (!runtime.isSearched) inBackground(enqueue(channelId) { search(channelId) })
+        // Somebody started while Discord was closed, and this chat wasn't checked because that was long ago
+        val isNew = !records.containsKey(channelId) && !runtime.isSynced
+        if (isNew && messages.any { isHidden(it.text) }) scheduleSync(channelId)
+
+        val unknownKeyId = messages.mapNotNull { readTextKey(it.text)?.keyId }.find { getKeys(channelId, it, now()).isEmpty() } ?: return
         if (!records.containsKey(channelId) && linkKey != null) {
             val last = channel.lastMessageId ?: messages[0].id
             change(channelId) { copy(cursor = toSnowflake(getTime(last) - CATCH_UP_MS)) }
@@ -920,10 +1896,10 @@ class Engine(
         scheduleSync(channelId)
     }
 
-    private fun getTextKeyId(text: String): String? {
+    private fun readTextKey(text: String): SealedText? {
         val message = parse(text)?.takeIf { it.type == Type.TEXT } ?: return null
         return try {
-            readText(message.bytes).keyId
+            readText(message.bytes)
         } catch (_: ProtocolException) {
             null
         }
@@ -940,16 +1916,20 @@ class Engine(
     private fun handleNew(channelId: Long, message: RawMessage) {
         val record = records[channelId]
         val runtime = getRuntime(channelId)
-        val type = parse(message.text)?.type
+        val type = parseRaw(message)?.type
+        live[channelId] = message.id
+        if (message.movedIds != null) {
+            if (record?.group != null) scheduleSync(channelId)
+            return
+        }
         if (type == null && record == null) return
         if (record != null && message.senderId != userId) {
             change(channelId) { copy(active = message.id) }
+            noteActive(channelId, message)
             if (type == null || type < 0x10) count(channelId)
             if (runtime.isSynced) inBackground(ask(channelId))
         }
-        val keyId = getTextKeyId(message.text)
-        val isConfirmation = keyId != null && record?.dm?.replies.orEmpty().values.any { it.session.keyId == keyId }
-        if (type != null && type >= 0x10 || isConfirmation) return scheduleSync(channelId)
+        if (type != null && (type >= 0x10 || record != null && isNewKey(record, message.text))) return scheduleSync(channelId)
 
         // Later there is less to load
         if (record == null || !runtime.isSynced || runtime.isScheduled) return
@@ -962,64 +1942,97 @@ class Engine(
 
     fun onDeleted(channelId: Long, messageId: Long) = inBackground(
         promises.start {
-            val isNeeded = records[channelId]?.posted?.containsKey(messageId) == true
-            if (isNeeded) enqueue(channelId) { repost(channelId, listOf(messageId)) } else done
+            if (isPostedHere(channelId, messageId)) enqueue(channelId) { repost(channelId, listOf(messageId)) } else done
         },
     )
 
-    /** Call this after each connection, because messages could have been missed */
     /** Something may have been missed. Until [onConnected], whatever is sent loads its chat first */
     fun onReconnected() = inBackground(
         promises.start {
-            for (runtime in runtimes.values) runtime.isSynced = false
+            for (runtime in runtimes.values) {
+                runtime.isSynced = false
+                runtime.isSearched = false
+            }
             done
         },
     )
 
+    /** Call this after each connection, because messages could have been missed */
     fun onConnected(): Promise<Unit> = promises.start {
         for (runtime in runtimes.values) {
             runtime.isSynced = false
+            runtime.isSearched = false
             runtime.failures = 0
             runtime.posts.clear()
+            runtime.unseenKeys = 0
         }
-        val changed = records.entries.filter { (channelId, record) ->
-            val last = platform.getChannel(channelId)?.lastMessageId
-            record.unsafe != null || record.dm != null && getOutbox(record.dm).isNotEmpty() ||
-                last != null && isAfter(last, record.cursor)
-        }.map { it.key }
-        promises.each(changed) { channelId -> syncSoon(channelId).recover { platform.onError(it) } }.map { }
+        val changed = records.keys.filter { mustSync(it, recordOf(it)) }
+        promises.each(changed) { channelId -> syncSoon(channelId).recover { platform.onError(it) } }.map { inBackground(checkNewChats()) }
+    }
+
+    private fun mustSync(channelId: Long, record: ChatRecord): Boolean {
+        val group = record.group
+        val isOpen = group != null && (
+            group.join?.pending.orEmpty().isNotEmpty() || group.next != null || getLeft(channelId).isNotEmpty() ||
+                group.pairs.values.any { it.unsafe != null } || group.changes.values.any { it.keyId == null }
+        )
+        if (record.unsafe != null || isOpen || getTexts(channelId).isNotEmpty()) return true
+        val last = platform.getChannel(channelId)?.lastMessageId
+        return last != null && isAfter(last, record.cursor)
     }
 
     // What the user decides
 
-    /** For a group, the result says whether there is anybody to encrypt for */
-    fun start(channelId: Long): Promise<SendKey> = promises.start {
+    fun start(channelId: Long): Promise<Unit> = promises.start {
         if (platform.getChannel(channelId)?.isGroup != true) {
-            return@start decide(channelId) { state, chat -> if (state.ready != null) state else start(state, chat, random) }
-                .map { SendKey.Blocked }
+            return@start decide(channelId, null) { state, chat -> if (state.ready != null) state else start(state, chat, random) }
         }
+        val wasSecure = isSecure(channelId)
+        enqueue(channelId) { syncNow(channelId).then { startGroup(channelId, wasSecure) } }
+    }
+
+    /** [memberId] is for the keys that are only for this group, see [Member.exchange] */
+    fun accept(channelId: Long, offer: Offer, memberId: Long? = null) =
+        decide(channelId, memberId) { state, chat -> accept(state, chat, offer, now(), random) }
+
+    /** [offer] is what the user saw, if there was one */
+    fun decline(channelId: Long, offer: Offer?, memberId: Long? = null) =
+        decide(channelId, memberId) { state, _ -> if (state.offer === offer) decline(state) else state }
+
+    fun verify(channelId: Long, keyId: String, memberId: Long? = null) = decide(channelId, memberId) { state, chat ->
+        val next = verify(state, keyId)
+        if (next === state) state else shareKeys(next, chat, random)
+    }
+
+    fun ignore(channelId: Long, memberId: Long): Promise<Unit> = promises.start {
         enqueue(channelId) {
-            syncNow(channelId).then {
-                val before = recordOf(channelId).group ?: GroupChat()
-                change(channelId) { copy(group = before.copy(isSecure = true)) }
-                prepareGroup(channelId).map { key ->
-                    if (key !is SendKey.Key && !before.isSecure) change(channelId) { copy(group = before) }
-                    key
-                }
-            }
+            val asked = getGroup(channelId).asked[memberId] ?: return@enqueue done
+            changeGroup(channelId) { copy(asked = this.asked + (memberId to asked.copy(isIgnored = true))) }
+            save(channelId)
         }
     }
 
-    fun accept(channelId: Long, offer: Offer) =
-        decide(channelId) { state, chat -> accept(state, chat, offer, now(), random) }
+    /** They keep what they could read before */
+    fun removeMember(channelId: Long, memberId: Long) = decideMember(channelId, memberId) { Change(isLetIn = false) }
 
-    /** [offer] is what the user saw, if there was one */
-    fun decline(channelId: Long, offer: Offer?) =
-        decide(channelId) { state, _ -> if (state.offer === offer) decline(state) else state }
-
-    fun verify(channelId: Long, keyId: String) = decide(channelId) { state, chat ->
-        val next = verify(state, keyId)
-        if (next === state) state else shareKeys(next, chat, random)
+    /**
+     * Only needed if this device was removed or lost its keys, or if there are several chats. Otherwise this happens by itself.
+     * [otherId] is for another chat than the one that is followed now, see [GroupView.others].
+     * The user has to choose that one and nothing else
+     */
+    fun askToJoin(channelId: Long, otherId: String? = null): Promise<Unit> = promises.start {
+        enqueue(channelId) {
+            syncNow(channelId).then {
+                val group = getGroup(channelId)
+                val other = group.others.find { it.keyId == otherId }
+                check(otherId == null || other != null) { "That secure chat changed in the meantime" }
+                if (other == null && !canAsk(channelId)) return@then done
+                changeGroup(channelId) { if (other != null) chooseChat(group, other, now()) else stopReading(group, now()) }
+                if (other?.message != null) handleGroupKeyMessage(channelId, other.message, getUserIds(channelId), true)
+                if (getGroup(channelId).current == null) makeJoin(channelId, true)
+                save(channelId).then { flush(channelId) }.then { ask(channelId) }
+            }
+        }
     }
 
     fun getRecord(channelId: Long): ChatRecord? = records[channelId]

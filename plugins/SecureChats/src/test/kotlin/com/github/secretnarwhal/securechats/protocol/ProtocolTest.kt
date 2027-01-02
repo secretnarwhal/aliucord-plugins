@@ -127,12 +127,12 @@ class ProtocolTest {
         assertEquals(vectors["file"].text("file"), toBase64(sealed))
 
         val groupVector = vectors["group"]
-        val created = createGroupKey(group, alice, listOf(bob, carol), mapOf(bob to session), null, aliceRandom)
+        val created = createGroupKey(group, alice, listOf(bob, carol), listOf(bob), mapOf(bob to session), null, aliceRandom)
         assertEquals(groupVector.text("message"), created.text)
         assertEquals(groupVector.text("key"), toHex(created.session.key))
         assertEquals(groupVector.text("history"), toHex(created.session.secret))
         val bobCarolKey = GroupKey(1, "0123456789abcdef", createRandom("bob and carol")(32), 0)
-        assertEquals(groupVector.text("shareByBob"), shareGroupKey(group, bob, created.session, mapOf(carol to bobCarolKey)))
+        checkJoin(vectors, created.session, session, bobCarolKey, bobRandom)
         assertEquals(vectors.text("request"), createRequest(Wanted.GROUP_KEY, fromHex(created.session.keyId)))
 
         val transferVector = vectors["transfer"]
@@ -148,6 +148,30 @@ class ProtocolTest {
         val devices = createDevicesMessage(linkKey, alice, dm, transfer.chats[0].entries, aliceRandom)
         assertEquals(vectors.text("devices"), devices)
         assertEquals(transferVector["qrCodes"].list().map { it.text() }, createQrCodes(writeTransfer(transfer)))
+    }
+
+    /** Carol asks, and Bob lets her in */
+    private fun checkJoin(vectors: Json, first: GroupSession, aliceBob: Session, bobCarol: MessageKey, bobRandom: Random) {
+        val vector = vectors["join"]
+        val pending = createInit(Chat(group, carol, 0), null, createRandom("carol"))
+        assertEquals(vector.text("seed"), toHex(pending.seed))
+        assertEquals(vector.text("message"), toText(createJoin(group, carol, first.keyId, pending.init, mapOf(bob to bobCarol))))
+        val reply = createReply(Chat(group, bob, carol, isPair = true), null, readInit(pending.init), bobRandom)
+        assertEquals(vector.text("reply"), createPair(bob, carol, reply.bytes))
+        checkSession(vector["session"], reply.session)
+
+        val next = createGroupKey(group, bob, listOf(alice, carol), listOf(alice, carol), mapOf(alice to aliceBob, carol to reply.session), replace(first), bobRandom)
+        assertEquals(vector["groupKey"].text("message"), next.text)
+        val oldKey = GroupKey(1, first.keyId, first.secret, time)
+        assertEquals(vector.text("groupHistory"), createHistory(group, bob, carol, reply.session, listOf(oldKey), bobRandom))
+        assertEquals(vectors["group"].text("shareByBob"), shareGroupKey(group, bob, next.session, mapOf(carol to bobCarol)))
+        val introduction = createInit(Chat(group, alice, carol), null, createRandom("introduction"))
+        assertEquals(vectors["pairWithProof"].text("message"), createPair(alice, carol, introduction.init, next.session))
+
+        val transfer = readTransfer(fromHex(vectors["groupTransfer"].text("bytes")))
+        assertEquals(vectors["groupTransfer"].text("bytes"), toHex(writeTransfer(transfer)))
+        val devices = createDevicesMessage(transfer.linkKey!!, bob, group, transfer.chats[1].entries, createRandom("devices of a pair"), carol)
+        assertEquals(vectors["groupTransfer"].text("devicesForPair"), devices)
     }
 
     @Test
@@ -235,36 +259,40 @@ class ProtocolTest {
     private fun readGroup(text: String, senderId: Long) =
         parse(text)!!.let { readGroupKey(it.bytes, it.type, group, senderId) }
 
+    private val members = listOf(alice, bob, carol)
+
     @Test
-    fun `group keys reach members through 1-to-1 keys, and others through a share`() {
+    fun `group keys reach members through the keys with them, and others through a share`() {
         val random = createRandom("group")
         val aliceBob = key("ab")
         val bobCarol = key("bc")
-        val created = createGroupKey(group, alice, listOf(carol, bob), mapOf(bob to aliceBob), null, random)
+        val created = createGroupKey(group, alice, listOf(carol, bob), listOf(bob, carol), mapOf(bob to aliceBob), null, random)
         val message = readGroup(created.text, alice)
         val bobs = openGroupKey(message, bob) { partner, keyId ->
             if (partner == alice && keyId == aliceBob.keyId) DmKey(aliceBob, true) else null
-        }!!
+        }!!.session
         assertArrayEquals(created.session.secret, bobs.secret)
-        assertEquals(listOf(alice, bob), bobs.readerIds)
+        assertEquals(members, bobs.allowedIds)
         assertNull(openGroupKey(message, carol) { _, _ -> DmKey(bobCarol, true) })
 
-        val members = listOf(alice, bob, carol)
-        val before = handleGroupKey(null, message, null, false, members)
-        assertNull(getGroupSendKey(before, members))
+        val context = KeyContext(carol, 1, 1, start = listOf(bobs.keyId))
+        val before = handleGroupKey(GroupChat(), message, null, context)
+        assertNull(before.current)
+        assertEquals(bobs.keyId, before.next!!.keyId)
         val share = readGroup(shareGroupKey(group, bob, bobs, mapOf(carol to bobCarol)), bob)
-        val carols = openGroupKey(share, carol) { partner, _ -> if (partner == bob) DmKey(bobCarol, true) else null }!!
-        assertSame(carols, getGroupSendKey(handleGroupKey(before, share, carols, true, members), members))
-        // Another device of Alice uses the copy that is for Bob
-        val others = openGroupKey(message, alice) { partner, _ -> if (partner == bob) DmKey(aliceBob, true) else null }
-        assertArrayEquals(created.session.secret, others!!.secret)
+        val opened = openGroupKey(share, carol) { partner, _ -> if (partner == bob) DmKey(bobCarol, true) else null }!!
+        assertArrayEquals(bobs.secret, opened.session.secret)
+        assertSame(opened.session, handleGroupShare(before, share, opened, context).current)
+        // Bob could have made this himself, and Discord could show it as sent by Alice
+        assertNull(openGroupKey(message, alice) { _, _ -> DmKey(aliceBob, true) })
     }
 
     @Test
     fun `group keys can't be moved, changed, replaced or sent by others`() {
         val random = createRandom("group")
         val aliceBob = key("ab")
-        val created = createGroupKey(group, alice, listOf(bob, carol), mapOf(bob to aliceBob), null, random)
+        val bobCarol = key("bc")
+        val created = createGroupKey(group, alice, listOf(bob, carol), listOf(bob), mapOf(bob to aliceBob), null, random)
         val bytes = parse(created.text)!!.bytes
 
         fun open(message: GroupKeyMessage) = openGroupKey(message, bob) { partner, keyId ->
@@ -272,7 +300,8 @@ class ProtocolTest {
         }
         assertNotNull(open(readGroupKey(bytes, Type.GROUP_KEY, group, alice)))
         assertNull(open(readGroupKey(bytes, Type.GROUP_KEY, dm, alice)))
-        assertFails { readGroupKey(bytes, Type.GROUP_KEY, group, 5) }
+        // She is in the group, but wasn't let in
+        assertFails { readGroupKey(bytes, Type.GROUP_KEY, group, carol) }
         for (i in 7 until bytes.size) {
             val changed = bytes.copyOf().also { it[i] = (it[i].toInt() xor 1).toByte() }
             val opened = try {
@@ -282,50 +311,119 @@ class ProtocolTest {
             }
             assertNull("Byte $i", opened)
         }
-        // Bob was in the group. He makes a copy for himself, and Discord shows it as sent by Alice
-        val withoutBob = concat(bytes.copyOf(43), byteArrayOf(2), bytes.copyOfRange(44, 52), bytes.copyOfRange(60, bytes.size))
-        assertFails { readGroupKey(withoutBob, Type.GROUP_KEY, group, alice) }
+        // Bob makes a copy for somebody who wasn't let in, and Discord shows it as sent by Alice
+        val forged = bytes.copyOf().also { uint(carol, 8).copyInto(it, bytes.size - 64) }
+        assertFails { readGroupKey(forged, Type.GROUP_KEY, group, alice) }
+
+        fun shareWrongKey(session: GroupSession): String {
+            val wrong = GroupSession(1, session.keyId, session.secret, session.replaces, members, members, alice, random(32), session.head)
+            return shareGroupKey(group, bob, wrong, mapOf(carol to bobCarol))
+        }
+        assertFails { readGroup(shareWrongKey(created.session), bob) }
+        val all = createGroupKey(group, alice, listOf(bob, carol), listOf(bob, carol), emptyMap(), null, random).session
+        assertNull(openGroupKey(readGroup(shareWrongKey(all), bob), carol) { _, _ -> DmKey(bobCarol, true) })
+    }
+
+    private inner class TestKey(val session: GroupSession, val message: GroupKeyMessage, private val readerId: Long) {
+        fun open(isCurrent: Boolean = true) = openGroupKey(message, readerId) { _, _ -> DmKey(key("ab"), isCurrent) }
     }
 
     @Test
-    fun `everybody uses the newest group key, and only sends if it is safe`() {
+    fun `everybody uses the newest group key of somebody who was let in, and only sends if it is safe`() {
         val random = createRandom("group")
-        val aliceBob = key("ab")
-        val members = listOf(alice, bob)
 
-        fun create(creator: Long, other: Long, state: GroupState? = null) =
-            readGroup(createGroupKey(group, creator, listOf(other), mapOf(other to aliceBob), state, random).text, creator)
+        fun create(creator: Long, replaces: Replaced?, allowedIds: List<Long> = listOf(bob)): TestKey {
+            val created = createGroupKey(group, creator, members - creator, allowedIds, mapOf(bob to key("ab")), replaces, random)
+            return TestKey(created.session, readGroup(created.text, creator), bob)
+        }
+        val a = create(alice, null)
+        val context = KeyContext(bob, 1, 1, start = listOf(a.session.keyId))
+        val first = handleGroupKey(GroupChat(), a.message, a.open(), context)
+        assertEquals(alice, first.current!!.creatorId)
+        // Without knowing that this is the only chat, the user has to choose it
+        val unclear = handleGroupKey(GroupChat(), a.message, a.open(), KeyContext(bob, 1, 1))
+        assertTrue(unclear.current == null && unclear.next == null && unclear.isUnclear)
+        assertEquals(alice, unclear.others[0].makerId)
 
-        fun open(message: GroupKeyMessage, isCurrent: Boolean) =
-            openGroupKey(message, if (message.creatorId == alice) bob else alice) { _, _ -> DmKey(aliceBob, isCurrent) }
-        val a = create(alice, bob)
-        val b = create(bob, alice)
-        val first = handleGroupKey(null, a, open(a, true), false, members)
-        val state = handleGroupKey(first, b, open(b, true), false, members)!!
-        assertEquals(bob, getGroupSendKey(state, members)!!.creatorId)
+        // Both replaced the first key, and the one that is later in the chat counts
+        val b = create(alice, replace(a.session))
+        val c = create(alice, replace(a.session))
+        val state = listOf(b, c).fold(first) { chat, next -> handleGroupKey(chat, next.message, next.open(), context) }
+        val current = state.current!!
+        assertEquals(c.session.keyId, current.keyId)
         // Repeating an old one doesn't bring it back
-        assertSame(state, handleGroupKey(state, a, open(a, true), false, members))
-        assertNull(getGroupSendKey(state, members + carol))
-        assertNull(getGroupSendKey(state, listOf(alice)))
-        // Somebody with an old 1:1 key could have made it
-        assertNull(getGroupSendKey(handleGroupKey(null, a, open(a, false), false, members), members))
-        // Somebody who wasn't in the group at that time
-        val skipped = handleGroupKey(null, a, open(a, true), false, listOf(bob))
-        assertNull(getGroupSendKey(handleGroupKey(skipped, a, open(a, true), false, members), members))
+        for (old in listOf(a, b)) assertEquals(state, handleGroupKey(state, old.message, old.open(), context))
+
+        fun handleNext(next: TestKey, isCurrent: Boolean = true) = handleGroupKey(state, next.message, next.open(isCurrent), context)
+        // A start by somebody who didn't know that there was one already
+        assertSame(current, handleNext(create(alice, null)).current)
+        // Somebody with an old key could have made it, so nothing can be sent
+        val old = create(alice, replace(current))
+        val waiting = handleNext(old, false)
+        assertEquals(old.session.keyId, waiting.next!!.keyId)
+        assertTrue(waiting.keys.any { it.keyId == old.session.keyId })
+        // Carol wasn't let in
+        assertSame(current, handleNext(create(carol, replace(current), listOf(alice, bob))).current)
         // The number can't be used up
-        assertEquals(MAX_EPOCH, create(alice, bob, state.copy(epoch = MAX_EPOCH)).epoch)
+        val high = create(alice, Replaced(MAX_EPOCH, a.session.keyId))
+        assertEquals(MAX_EPOCH, high.message.epoch)
+        assertSame(current, handleNext(high).current)
     }
 
     @Test
-    fun `the biggest group and the most keys fit in one message`() {
+    fun `the biggest messages of a group fit in one message`() {
         val random = createRandom("group")
-        val members = List(MAX_MEMBERS - 1) { carol + it }
-        val keys = members.associateWith { key("ab") }
-        val created = createGroupKey(group, alice, members, keys, null, random)
-        shareGroupKey(group, alice, created.session, keys)
+        val others = List(MAX_MEMBERS - 1) { carol + it }
+        val keys = others.associateWith { key("ab") }
+        val session = createGroupKey(group, alice, others, others, keys, null, random).session
+        assertEquals(MAX_MEMBERS, session.allowedIds.size)
+        shareGroupKey(group, alice, session, keys)
+        val init = createInit(Chat(group, alice, 0), null, random).init
+        toText(createJoin(group, alice, session.keyId, init, keys))
+        createPair(alice, bob, init, session)
+        createPair(bob, alice, createReply(Chat(group, bob, alice), null, readInit(init), random).bytes, session)
+        createHistory(group, alice, bob, key("ab"), List(60) { GroupKey(it + 1L, toHex(random(8)), random(32), 1) }, random)
+
         val entry = Entry(EntryKind.READ_ONLY, false, 1, "0123456789abcdef", NO_KEY_ID, 1, ByteArray(32))
         createDevicesMessage(ByteArray(32) { 1 }, alice, dm, List(MAX_ENTRIES) { entry }, random)
         assertFails { createDevicesMessage(ByteArray(32), alice, dm, listOf(entry), random) }
+    }
+
+    @Test
+    fun `joining and its keys can be read from the vectors`() {
+        for (name in listOf("vectors.json", "vectorsWithoutPassword.json")) {
+            val vectors = load(name)
+            val vector = vectors["join"]
+            val first = vectors["group"]
+
+            fun bytesOf(text: String) = parse(text)!!.bytes
+            val wish = readJoin(bytesOf(vector.text("message")))
+            val bobCarol = first["bobAndCarolKey"].let { GroupKey(1, it.text("keyId"), fromHex(it.text("history")), 0) }
+            assertTrue(hasJoinKey(wish, group, carol, bob, listOf(bobCarol)))
+            assertFalse(hasJoinKey(wish, group, carol, alice, listOf(bobCarol)))
+            val reply = readPair(bytesOf(vector.text("reply")), bob)
+            val pending = Pending(wish.init, fromHex(vector.text("seed")), NO_KEY_ID, NO_KEY_ID)
+            val session = acceptReply(Chat(group, carol, bob, isPair = true), null, pending, reply.bytes)!!
+            checkSession(vector["session"], session)
+            val opened = openGroupKey(readGroup(vector["groupKey"].text("message"), bob), carol) { _, _ -> DmKey(session, true) }!!.session
+            assertEquals(vector["groupKey"].text("history"), toHex(opened.secret))
+            val older = openHistory(readHistory(bytesOf(vector.text("groupHistory"))), group, bob, session).single()
+            assertEquals(listOf<Any?>(first.text("keyId"), first.text("history"), bob), listOf<Any?>(older.keyId, toHex(older.secret), older.sharedBy))
+
+            val pair = readPair(bytesOf(vectors["pairWithProof"].text("message")), alice)
+            val reader = GroupChat(keys = listOf(GroupKey(2, opened.keyId, opened.secret, 0)), proofKeys = listOf(opened.keyId))
+            assertEquals(vectors["pairWithProof"].text("proofKeyId"), checkProof(reader, pair.proof!!, alice, carol, pair.bytes))
+            assertNull(checkProof(reader, pair.proof, bob, carol, pair.bytes))
+            assertNull(checkProof(reader.copy(proofKeys = emptyList()), pair.proof, alice, carol, pair.bytes))
+
+            val transfer = readTransfer(fromHex(vectors["groupTransfer"].text("bytes")))
+            assertEquals(listOf(false, true), transfer.chats.map { isPairOf(transfer, it) })
+            val linkKey = fromHex(vectors.text("linkKeyOfAlice"))
+            val devices = bytesOf(vectors["groupTransfer"].text("devicesForPair"))
+            val entry = openDevicesMessage(devices, linkKey, bob, group, carol).single()
+            assertEquals(toHex(transfer.chats[1].entries.single().secret), toHex(entry.secret))
+            assertFails { openDevicesMessage(devices, linkKey, bob, group) }
+        }
     }
 
     @Test
@@ -344,7 +442,8 @@ class ProtocolTest {
         val vectors = load("vectors.json")
         val rotation = vectors["rotation"]
         val texts = listOf("init", "reply", "confirm").map { rotation.text(it) } +
-            listOf(vectors.text("devices"), vectors.text("request"), vectors["group"].text("message"))
+            listOf(vectors.text("devices"), vectors.text("request"), vectors["group"].text("message")) +
+            listOf("message", "reply", "groupHistory").map { vectors["join"].text(it) }
         val chat = Chat(dm, bob, alice, fromHex(vectors.text("linkKeyOfAlice")))
         val random = createRandom("changes")
         for (i in 0 until 3000) {
@@ -358,7 +457,7 @@ class ProtocolTest {
             val text = toBase64(changed)
             val sender = if (i % 2 == 0) alice else bob
             assertNull(handle(DmState(), chat, RawMessage(toSnowflake(time) + i, sender, text), time, random).state.session)
-            for (read in listOf<(ByteArray) -> Any>(::readTransfer, ::readChat, { openBackup(it, "") }, { addQrCode(null, toBase64(it)) })) {
+            for (read in listOf<(ByteArray) -> Any>(::readTransfer, { readChat(it, alice) }, { readAccount(it, alice) }, { openBackup(it, "") }, { addQrCode(null, toBase64(it)) })) {
                 assertFails { read(changed) }
             }
         }

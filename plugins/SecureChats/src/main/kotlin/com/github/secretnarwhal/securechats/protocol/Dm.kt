@@ -39,13 +39,30 @@ sealed class Offer {
     /** The partner uses a key from before, probably from a backup */
     class Old(val init: ByteArray, val hash: String) : Offer()
 
-    sealed class WithSession(val session: Session) : Offer()
+    sealed class WithSession(val session: Session) : Offer() {
+        /** The same about a newer key */
+        abstract fun with(session: Session): WithSession
+    }
 
     /** A linked device of the user has another key, which the user didn't accept here */
-    class Device(session: Session) : WithSession(session)
+    class Device(session: Session) : WithSession(session) {
+        override fun with(session: Session) = Device(session)
+    }
 
     /** The partner uses a key that the user accepted and then declined */
-    class Confirmed(session: Session) : WithSession(session)
+    class Confirmed(session: Session) : WithSession(session) {
+        override fun with(session: Session) = Confirmed(session)
+    }
+
+    /** The partner let the user into a group with another key than before. It needs the confirmation */
+    class Answer(session: Session, val confirm: ByteArray) : WithSession(session) {
+        override fun with(session: Session) = Answer(session, confirm)
+    }
+
+    /** The partner still uses the key from before the user let them into a group with a new one */
+    class Previous(session: Session) : WithSession(session) {
+        override fun with(session: Session) = Previous(session)
+    }
 
     /** A device of the user that isn't linked made its own key */
     class Unlinked : Offer()
@@ -141,11 +158,15 @@ enum class Event {
 
     /** Somebody else encrypted this group */
     GROUP_SECURED,
+
+    /** Somebody wants to join a group that the user can read */
+    WANTS_IN,
+
+    /** Somebody let the user into a group */
+    LET_IN,
 }
 
 class Result(val state: DmState, val events: List<Event>)
-
-class RawMessage(val id: Long, val senderId: Long, val text: String)
 
 private fun unchanged(state: DmState, vararg events: Event) = Result(state, events.toList())
 
@@ -280,7 +301,8 @@ private sealed class Source {
 /** Gives the keys of this chat to the linked devices */
 fun shareKeys(state: DmState, chat: Chat, random: Random): DmState {
     val linkKey = chat.linkKey ?: return state
-    val text = createDevicesMessage(linkKey, chat.userId, chat.channelId, getEntries(state).takeLast(MAX_ENTRIES), random)
+    val entries = getEntries(state).takeLast(MAX_ENTRIES)
+    val text = createDevicesMessage(linkKey, chat.userId, chat.channelId, entries, random, chat.pairId)
     val bytes = fromBase64(text)
     return addMine(state.copy(resend = state.resend + listOf(bytes)), bytes)
 }
@@ -307,8 +329,8 @@ private fun commit(
     if (!isFresh(session.base)) {
         if (session.base == current?.keyId) return switchTo(state, session, time, now, true, Keep.YES)
         if (offer is Offer.WithSession && session.base == offer.session.keyId) {
-            val next = if (offer is Offer.Device) Offer.Device(session) else Offer.Confirmed(session)
-            return unchanged(state.copy(offer = next, history = state.history + toOld(offer.session, NO_KEY_ID, time, false)))
+            val history = state.history + toOld(offer.session, NO_KEY_ID, time, false)
+            return unchanged(state.copy(offer = offer.with(session), history = history))
         }
         val isBehind = source is Source.Device && !isKnown(state, session.base)
         return if (isBehind) unchanged(state.copy(isSecure = true, missing = session.keyId), Event.BEHIND) else unchanged(state)
@@ -405,8 +427,12 @@ fun accept(state: DmState, chat: Chat, offer: Offer, now: Long, random: Random):
     if (state.offer !== offer) return state
     val accepted = state.copy(offer = null)
     return when (offer) {
-        is Offer.WithSession ->
-            shareKeys(switchTo(accepted, offer.session, now, now, false, Keep.READY).state, chat, random)
+        // They still have the key from before, so somebody else got the new one
+        is Offer.Previous -> accepted.copy(approval = null, replies = declineReplies(state.replies))
+        is Offer.WithSession -> {
+            val next = shareKeys(switchTo(accepted, offer.session, now, now, false, Keep.READY).state, chat, random)
+            if (offer is Offer.Answer) addMine(next.copy(resend = next.resend + listOf(offer.confirm)), offer.confirm) else next
+        }
         is Offer.New -> {
             val next = accepted.copy(
                 replies = declineReplies(state.replies),
@@ -425,6 +451,10 @@ fun accept(state: DmState, chat: Chat, offer: Offer, now: Long, random: Random):
  */
 fun decline(state: DmState): DmState {
     val offer = state.offer
+    // The new one is right, so whoever uses the key from before is somebody else
+    if (offer is Offer.Previous) {
+        return state.copy(offer = null, session = null, isVerified = false, history = addDeclined(state.history, offer.session))
+    }
     val replies = declineReplies(state.replies)
     val pending = if (isStarting(state)) null else state.pending
     val next = state.copy(offer = null, approval = null, pending = pending, replies = replies)
@@ -524,6 +554,35 @@ private fun handleReply(state: DmState, chat: Chat, bytes: ByteArray, random: Ra
     return unchanged(addMine(accepted, confirm))
 }
 
+/**
+ * For a wish to join a group, which any member can answer. The partner made a new key for it, but there is one already,
+ * so the user has to agree to that first
+ */
+fun offerReply(state: DmState, chat: Chat, pending: Pending, bytes: ByteArray, random: Random): Result {
+    val session = acceptReply(chat, null, pending, bytes) ?: return unchanged(state)
+    if (isKnown(state, session.keyId) || state.ready?.session?.keyId == session.keyId) return unchanged(state)
+    return warn(state, Offer.Answer(session, createConfirm(chat, session, state.session?.keyId ?: NO_KEY_ID, bytes, random)))
+}
+
+/**
+ * For a group: the partner still uses the key from before the user let them in with a new one. Either somebody else was
+ * faster with letting them in, or the one who asked wasn't them. The older key mustn't come back silently, so the user has
+ * to decide. Nothing changes before that. [keyId] is that of the key that they used
+ */
+fun offerPrevious(state: DmState, keyId: String): Result {
+    val session = state.session
+    val lock = getLockKey(state)
+    val isUnused = session?.keyId == keyId && state.replies.values.any { it.isMine && it.session === lock }
+    return if (isUnused) warn(state, Offer.Previous(session!!)) else unchanged(state)
+}
+
+/** For a group: another device of the user let the partner in with this key, which the user didn't accept here */
+fun offerDevice(state: DmState, keyId: String): Result {
+    val reply = state.replies.values.find { !it.isMine && it.session.keyId == keyId } ?: return unchanged(state)
+    val isNew = isFresh(reply.session.base) && state.session != null && state.offer == null && getLockKey(state)?.keyId != keyId
+    return if (isNew) warn(state, Offer.Device(reply.session)) else unchanged(state)
+}
+
 /** An own device that isn't linked has a key */
 private fun noticeUnlinked(state: DmState, epoch: Long): Result {
     if (state.session != null && epoch == 1L) return warn(state, Offer.Unlinked())
@@ -601,7 +660,8 @@ private fun handleOwn(state: DmState, chat: Chat, message: Parsed, messageId: Lo
         Type.CONFIRM -> handleOtherConfirm(state, chat, bytes, messageId, now, random)
         Type.DEVICES -> {
             val linkKey = chat.linkKey ?: return unchanged(state)
-            handleDeviceKeys(state, openDevicesMessage(bytes, linkKey, chat.userId, chat.channelId), getTime(messageId), now)
+            val entries = openDevicesMessage(bytes, linkKey, chat.userId, chat.channelId, chat.pairId)
+            handleDeviceKeys(state, entries, getTime(messageId), now)
         }
         Type.REQUEST -> {
             val request = readRequest(bytes)
@@ -737,8 +797,14 @@ sealed class SendKey {
     /** Nothing can be sent */
     object Blocked : SendKey()
 
-    /** Nothing can be sent, because there is no secure chat with any member of the group */
+    /** Nobody else was let into the group yet */
     object NoMembers : SendKey()
+
+    /** Somebody has to let the user into the group */
+    object NotLetIn : SendKey()
+
+    /** Others were asked for the newest group key */
+    object NoCopy : SendKey()
 }
 
 fun getSendKey(state: DmState): SendKey = when {
@@ -746,6 +812,27 @@ fun getSendKey(state: DmState): SendKey = when {
     state.session == null || state.offer != null || state.approval != null || isStartReady(state) || state.isRestored ->
         SendKey.Blocked
     else -> SendKey.Key(state.session)
+}
+
+/**
+ * For two members of a group: the key to lock a group key for the partner with, and the only one that theirs may be locked
+ * with. An exchange that only the other side still has to finish is enough, because nobody else can open what is locked with it
+ */
+fun getLockKey(state: DmState): MessageKey? {
+    if (state.offer != null || state.isRestored) return null
+    if (state.ready != null && isStartReady(state)) return state.ready.session
+    val answered = state.replies.entries.lastOrNull { (init, reply) ->
+        isFresh(reply.session.base) && !reply.isDeclined && !reply.isReplaced &&
+            (!state.isSecure || state.approval != null && state.approval.init == toInit(init))
+    }
+    if (answered != null) return answered.value.session
+    return (getSendKey(state) as? SendKey.Key)?.key
+}
+
+/** Keys that were made with this one, which the partner could be using already because their confirmation is missing here */
+fun getNextKeys(state: DmState, key: MessageKey): List<MessageKey> {
+    val sessions = listOfNotNull(state.ready?.session) + state.replies.values.filter { !it.isDeclined }.map { it.session }
+    return sessions.filter { it.base == key.keyId }
 }
 
 /** [isOutdated]: the key was replaced before that message, so somebody else may have written it */

@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import com.aliucord.Logger
+import com.github.secretnarwhal.securechats.protocol.Account
 import com.github.secretnarwhal.securechats.protocol.ChatRecord
 import com.github.secretnarwhal.securechats.protocol.NONCE_BYTES
 import com.github.secretnarwhal.securechats.protocol.ProtocolException
@@ -11,8 +12,10 @@ import com.github.secretnarwhal.securechats.protocol.Reader
 import com.github.secretnarwhal.securechats.protocol.TAG_BYTES
 import com.github.secretnarwhal.securechats.protocol.concat
 import com.github.secretnarwhal.securechats.protocol.id
+import com.github.secretnarwhal.securechats.protocol.readAccount
 import com.github.secretnarwhal.securechats.protocol.readChat
 import com.github.secretnarwhal.securechats.protocol.uint
+import com.github.secretnarwhal.securechats.protocol.writeAccount
 import com.github.secretnarwhal.securechats.protocol.writeChat
 import java.io.File
 import java.io.FileOutputStream
@@ -26,6 +29,9 @@ import javax.crypto.spec.GCMParameterSpec
 private const val PROVIDER = "AndroidKeyStore"
 private const val ALIAS = "SecureChats"
 private const val CHAT = ".chat"
+private const val ACCOUNT = "account"
+
+/** Of version 1.1 */
 private const val LINK_KEY = "link"
 private const val OFF = "off"
 
@@ -33,7 +39,7 @@ private const val OFF = "off"
 private const val ASIDE = ".bad"
 
 /** [damaged] are chats whose keys can't be read anymore */
-class SavedKeys(val chats: Map<Long, ChatRecord>, val linkKey: ByteArray?, val off: Set<Long>, val damaged: Set<Long>)
+class SavedKeys(val chats: Map<Long, ChatRecord>, val account: Account, val off: Set<Long>, val damaged: Set<Long>)
 
 /**
  * The keys of an account, in files that only Discord can read and that aren't part of Android's backups.
@@ -62,15 +68,16 @@ class KeyFiles(context: Context, private val userId: Long, private val logger: L
         unreadable.clear()
         for (id in names.filter { it.endsWith(CHAT) || it.endsWith(ASIDE) }.mapNotNull { it.substringBefore('.').toLongOrNull() }.distinct()) {
             val name = "$id$CHAT"
-            val chat = tryRead(name, name, ::readChat)
+            val chat = tryRead(name, name) { readChat(it, userId) }
             if (chat == null && name in names) unreadable += id
             // Maybe the Keystore only failed for a moment when this was put aside
-            val older = if (chat?.isSecure == true) null else tryRead("$id$ASIDE", name, ::readChat)
+            val older = if (chat?.isSecure == true) null else tryRead("$id$ASIDE", name) { readChat(it, userId) }
             val best = older ?: chat
             if (best != null) chats[id] = best
             if (older == null && (chat == null || "$id$ASIDE" in names)) damaged += id
         }
-        return SavedKeys(chats, tryRead(LINK_KEY, LINK_KEY) { it }, tryRead(OFF, OFF, ::readIds).orEmpty(), damaged)
+        val account = tryRead(ACCOUNT, ACCOUNT) { readAccount(it, userId) } ?: Account(tryRead(LINK_KEY, LINK_KEY) { it })
+        return SavedKeys(chats, account, tryRead(OFF, OFF, ::readIds).orEmpty(), damaged)
     }
 
     @Synchronized
@@ -84,7 +91,12 @@ class KeyFiles(context: Context, private val userId: Long, private val logger: L
         write(name, writeChat(chat))
     }
 
-    fun saveLinkKey(linkKey: ByteArray) = write(LINK_KEY, linkKey)
+    /** The old file has a key that may be replaced now */
+    @Synchronized
+    fun saveAccount(account: Account) {
+        write(ACCOUNT, writeAccount(account))
+        File(directory, LINK_KEY).delete()
+    }
 
     fun saveOff(channelIds: Set<Long>) = write(OFF, concat(uint(channelIds.size.toLong(), 4), concat(channelIds.map { id(it) })))
 

@@ -3,16 +3,17 @@ package com.github.secretnarwhal.securechats
 import com.aliucord.Http
 import com.aliucord.Utils
 import com.aliucord.utils.RxUtils.await
+import com.aliucord.wrappers.ChannelWrapper.Companion.id
 import com.aliucord.wrappers.ChannelWrapper.Companion.lastMessageId
 import com.discord.stores.StoreChannels
 import com.discord.stores.StoreStream
 import com.discord.utilities.rest.RestAPI
+import com.github.secretnarwhal.securechats.protocol.Account
 import com.github.secretnarwhal.securechats.protocol.Channel
 import com.github.secretnarwhal.securechats.protocol.ChatRecord
 import com.github.secretnarwhal.securechats.protocol.Event
 import com.github.secretnarwhal.securechats.protocol.Platform
 import com.github.secretnarwhal.securechats.protocol.Promise
-import com.github.secretnarwhal.securechats.protocol.RawMessage
 import com.github.secretnarwhal.securechats.protocol.isAfter
 import rx.Observable
 import java.io.IOException
@@ -20,6 +21,7 @@ import java.security.SecureRandom
 import java.util.Collections
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import com.discord.api.channel.Channel as DiscordChannel
 import com.discord.api.message.Message as ApiMessage
 
 private const val FRIEND = 1
@@ -30,7 +32,9 @@ private const val TIMEOUT_MS = 30_000
 class DiscordPlatform(
     override val executor: ScheduledExecutorService,
     private val files: KeyFiles,
-    private val onChat: (channelId: Long, event: Event) -> Unit,
+    /** Chats where the user turned encryption off */
+    @Volatile var off: Set<Long>,
+    private val onChat: (channelId: Long, event: Event, memberId: Long?) -> Unit,
     private val onFailure: (Throwable) -> Unit,
 ) : Platform {
     private val secureRandom = SecureRandom()
@@ -50,7 +54,7 @@ class DiscordPlatform(
 
     override fun saveChat(channelId: Long, chat: ChatRecord) = attempt { files.saveChat(channelId, chat) }
 
-    override fun saveLinkKey(linkKey: ByteArray) = attempt { files.saveLinkKey(linkKey) }
+    override fun saveAccount(account: Account) = attempt { files.saveAccount(account) }
 
     /** Runs right away, because the engine is already on its own thread */
     private fun attempt(task: () -> Unit): Promise<Unit> {
@@ -84,8 +88,8 @@ class DiscordPlatform(
             .use { it.assertOk() }
     }
 
-    override fun fetch(channelId: Long, after: Long?, limit: Int) = inBackground {
-        load(RestAPI.api.getChannelMessages(channelId, null, after, limit)).map { RawMessage(it.o(), it.e().id, it.i().orEmpty()) }
+    override fun fetch(channelId: Long, after: Long?, limit: Int, before: Long?) = inBackground {
+        load(RestAPI.api.getChannelMessages(channelId, before, after, limit)).map { toRaw(it) }
     }
 
     override fun exists(channelId: Long, messageId: Long) = inBackground {
@@ -94,15 +98,28 @@ class DiscordPlatform(
 
     override fun getChannel(channelId: Long): Channel? {
         val channel = findChannel(channelId)?.takeIf { isPrivate(it) } ?: return null
-        val saved = channel.lastMessageId.takeIf { it != 0L }
-        val recent = StoreStream.getMessagesMostRecent().mostRecentIds[channelId]
-        val last = if (recent == null || saved != null && isAfter(saved, recent)) saved else recent
+        val last = getLastMessageId(channel, StoreStream.getMessagesMostRecent().mostRecentIds)
         return Channel(isGroup(channel), getRecipientIds(channel), last)
     }
 
+    private fun getLastMessageId(channel: DiscordChannel, recentIds: Map<Long, Long>): Long? {
+        val saved = channel.lastMessageId.takeIf { it != 0L }
+        val recent = recentIds[channel.id]
+        return if (recent == null || saved != null && isAfter(saved, recent)) saved else recent
+    }
+
+    private fun getPrivateChannels() =
+        StoreStream.getChannels().getChannelsForGuild(StoreChannels.PRIVATE_CHANNELS_ID).values.filter { isPrivate(it) }
+
+    override fun getChannelIds(): List<Long> {
+        val recentIds = StoreStream.getMessagesMostRecent().mostRecentIds
+        return getPrivateChannels().sortedByDescending { getLastMessageId(it, recentIds) ?: 0 }.map { it.id }
+    }
+
+    override fun isOff(channelId: Long) = channelId in off
+
     override fun getDm(userId: Long): Long? =
-        StoreStream.getChannels().getChannelsForGuild(StoreChannels.PRIVATE_CHANNELS_ID).entries
-            .find { (_, channel) -> isPrivate(channel) && !isGroup(channel) && getRecipientIds(channel) == listOf(userId) }?.key
+        getPrivateChannels().find { !isGroup(it) && getRecipientIds(it) == listOf(userId) }?.id
 
     override fun mustAsk(channelId: Long, partnerId: Long) =
         StoreStream.getUserRelationships().relationships[partnerId] != FRIEND && channelId !in answered
@@ -111,7 +128,7 @@ class DiscordPlatform(
         answered.add(channelId)
     }
 
-    override fun onEvent(channelId: Long, event: Event) = onChat(channelId, event)
+    override fun onEvent(channelId: Long, event: Event, memberId: Long?) = onChat(channelId, event, memberId)
 
     override fun onError(error: Throwable) = onFailure(error)
 }

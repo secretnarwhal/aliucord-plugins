@@ -14,12 +14,13 @@ import com.discord.models.message.Message
 import com.discord.stores.StoreMessagesHolder
 import com.discord.stores.StoreStream
 import com.discord.widgets.chat.list.WidgetChatList
-import com.github.secretnarwhal.securechats.protocol.RawMessage
+import com.github.secretnarwhal.securechats.protocol.createRaw
 import de.robv.android.xposed.XC_MethodHook
 import org.json.JSONObject
 import rx.subjects.Subject
 import java.lang.reflect.Member
 import java.lang.reflect.Modifier
+import com.discord.api.message.Message as ApiMessage
 
 private const val DM = 1
 private const val GROUP_DM = 3
@@ -52,7 +53,24 @@ fun getChatName(channelId: Long): String {
 /** When it was sent or last edited */
 fun getTime(message: Message): Long = (message.editedTimestamp ?: message.timestamp)?.g() ?: 0
 
-fun toRaw(message: Message) = RawMessage(message.id, message.author?.id ?: 0, message.content.orEmpty())
+fun toRaw(message: Message) = createRaw(
+    message.id,
+    message.author?.id ?: 0,
+    message.content,
+    message.type,
+    message.mentions.orEmpty().map { it.id },
+    message.editedTimestamp != null,
+)
+
+/** As it comes from Discord's servers */
+fun toRaw(message: ApiMessage) = createRaw(
+    message.o(),
+    message.e()?.id ?: 0,
+    message.i(),
+    message.F(),
+    message.t().orEmpty().map { it.id },
+    message.j() != null,
+)
 
 /** Like copy() of data classes, whose parameters have no names in Discord's classes */
 fun <T : Any> T.with(field: String, value: Any?): T {

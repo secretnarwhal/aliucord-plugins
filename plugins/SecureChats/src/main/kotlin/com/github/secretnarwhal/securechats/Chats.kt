@@ -6,8 +6,10 @@ import com.aliucord.Logger
 import com.aliucord.Utils
 import com.aliucord.api.SettingsAPI
 import com.discord.models.message.Message
+import com.github.secretnarwhal.securechats.protocol.Attention
 import com.github.secretnarwhal.securechats.protocol.Engine
 import com.github.secretnarwhal.securechats.protocol.Event
+import com.github.secretnarwhal.securechats.protocol.GroupState
 import com.github.secretnarwhal.securechats.protocol.MAX_TEXT_BYTES
 import com.github.secretnarwhal.securechats.protocol.PASSWORD_ONLY
 import com.github.secretnarwhal.securechats.protocol.PLAIN
@@ -18,6 +20,7 @@ import com.github.secretnarwhal.securechats.protocol.SendKey
 import com.github.secretnarwhal.securechats.protocol.getLabel
 import com.github.secretnarwhal.securechats.protocol.getProblem
 import com.github.secretnarwhal.securechats.protocol.getSendKey
+import com.github.secretnarwhal.securechats.protocol.needsAnswer
 import com.github.secretnarwhal.securechats.protocol.parse
 import java.util.Collections
 import java.util.concurrent.CopyOnWriteArraySet
@@ -35,6 +38,9 @@ private const val LOGIN_CHECKS = 10
 private const val LOGIN_DELAY_MS = 500L
 private const val MAX_APPROVED = 100
 
+/** Others may have answered by then */
+private const val WANTS_IN_DELAY_MS = 5000L
+
 /** What is shown in place of a message. Without a [text] it stays as it is */
 class Shown(val text: String?, val label: String)
 
@@ -44,15 +50,15 @@ class Chats(
     private val settings: SettingsAPI,
     private val logger: Logger,
     private val passwords: Passwords,
+    openChat: (channelId: Long) -> Unit,
 ) {
     private inner class Loaded(
         val engine: Engine,
         val platform: DiscordPlatform,
         val files: KeyFiles,
         private val damaged: Set<Long>,
-        @Volatile var off: Set<Long>,
     ) {
-        val outbox = Outbox(engine, executor, passwords, { it in off }, ::isDamaged, { !isBroken })
+        val outbox = Outbox(engine, executor, passwords, platform::isOff, ::isDamaged, { !isBroken })
 
         /** Until there are new keys */
         fun isDamaged(channelId: Long) = channelId in damaged && !engine.isSecure(channelId)
@@ -71,6 +77,7 @@ class Chats(
 
     private val executor = ScheduledThreadPoolExecutor(1, ThreadPoolExecutor.DiscardPolicy())
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
+    private val notices = Notices(logger, openChat)
 
     @Volatile private var loaded: Loaded? = null
     private var loading: Promise<Loaded>? = null
@@ -137,10 +144,10 @@ class Chats(
         if (Build.VERSION.SDK_INT < MIN_ANDROID) throw IllegalStateException("The keys can only be stored since Android 6")
         val files = KeyFiles(context, userId, logger)
         val saved = files.load()
-        val platform = DiscordPlatform(executor, files, ::onEvent) { logger.error("A secure chat failed", it) }
-        val engine = Engine(platform, userId, saved.linkKey, saved.chats)
+        val platform = DiscordPlatform(executor, files, saved.off, ::onEvent) { logger.error("A secure chat failed", it) }
+        val engine = Engine(platform, userId, saved.account, saved.chats)
         engine.subscribe(::notifyListeners)
-        return Loaded(engine, platform, files, saved.damaged, saved.off)
+        return Loaded(engine, platform, files, saved.damaged)
     }
 
     @Synchronized
@@ -207,35 +214,45 @@ class Chats(
 
     fun sync(channelId: Long) = withLoaded { it.engine.sync(channelId).whenDone({ }, { error -> logger.error("A chat couldn't be loaded", error) }) }
 
-    private fun onEvent(channelId: Long, event: Event) {
+    private fun onEvent(channelId: Long, event: Event, memberId: Long?) {
         // There is a key now, so encryption has to be on again
-        if (event == Event.ESTABLISHED || event == Event.SECURED) setOff(channelId, false)
-        val name = getChatName(channelId)
-        val notice = when (event) {
-            Event.WARNING -> "$name's key changed. Nothing is sent there until you decide, with /secure"
-            Event.ASKED -> "$name wants to start a secure chat. Answer with /secure"
-            Event.ESTABLISHED -> "New messages with $name are encrypted"
-            Event.GROUP_SECURED -> "$name is encrypted now. /secure shows who can't read new messages"
-            Event.FAILED -> "A message of the key exchange couldn't be sent. SecureChats tries again later"
-            else -> return
+        if (event == Event.ESTABLISHED || event == Event.SECURED) saveOff(channelId, false)
+        if (event == Event.WANTS_IN && memberId != null) {
+            executor.schedule({ showWantsIn(channelId, memberId) }, WANTS_IN_DELAY_MS, TimeUnit.MILLISECONDS)
+        } else {
+            notices.show(channelId, event)
         }
-        Utils.showToast(notice, true)
     }
+
+    private fun showWantsIn(channelId: Long, memberId: Long) {
+        val member = engine?.getGroupView(channelId)?.members?.find { it.id == memberId } ?: return
+        if (needsAnswer(member, GroupState.IN) && !isOff(channelId)) notices.show(channelId, Event.WANTS_IN, memberId)
+    }
+
+    /** What the user has to answer in this chat */
+    fun getAttention(channelId: Long): Attention? = if (isOff(channelId)) null else engine?.getAttention(channelId)
 
     // Turning encryption off
 
-    fun isOff(channelId: Long) = current?.off.orEmpty().contains(channelId)
+    fun isOff(channelId: Long) = current?.platform?.isOff(channelId) == true
 
     fun setOff(channelId: Long, isOff: Boolean) {
+        saveOff(channelId, isOff)
+        // Meanwhile nobody was asked to let the user in
+        if (!isOff) sync(channelId)
+    }
+
+    private fun saveOff(channelId: Long, isOff: Boolean) {
         val current = current ?: return
+        val platform = current.platform
         synchronized(current) {
-            if (channelId in current.off == isOff) return
-            val next = if (isOff) current.off + channelId else current.off - channelId
+            if (platform.isOff(channelId) == isOff) return
+            val next = if (isOff) platform.off + channelId else platform.off - channelId
             // Turning it on works anyway
-            if (!isOff) current.off = next
+            if (!isOff) platform.off = next
             try {
                 current.files.saveOff(next)
-                current.off = next
+                platform.off = next
             } catch (e: Exception) {
                 logger.errorToast("This couldn't be saved", e)
             }
@@ -246,7 +263,7 @@ class Chats(
     /** Whether messages that are sent here are encrypted */
     fun isEncrypting(channelId: Long): Boolean {
         val current = current ?: return false
-        return channelId !in current.off && (current.engine.isSecure(channelId) || current.isDamaged(channelId))
+        return !current.platform.isOff(channelId) && (current.engine.isSecure(channelId) || current.isDamaged(channelId))
     }
 
     fun isDamaged(channelId: Long) = current?.isDamaged(channelId) == true
@@ -312,11 +329,14 @@ class Chats(
         val engine = engine ?: return null
         val time = getTime(message)
         return when (val result = engine.read(message.channelId, toRaw(message), time)) {
-            is ReadResult.Text -> Shown(result.text, getLabel(result.epoch, result.time, result.isOutdated, result.isWrongTime, result.isCopy))
+            is ReadResult.Text -> Shown(result.text, getTextLabel(result))
             is ReadResult.Failed -> Shown(null, getProblem(result.problem))
             null -> if (engine.isUnexpectedlyPlain(message.channelId, time)) getPlainLabel(message)?.let { Shown(null, it) } else null
         }
     }
+
+    private fun getTextLabel(result: ReadResult.Text) =
+        getLabel(result.epoch, result.time, result.isOutdated, result.isWrongTime, result.isCopy, result.sharedBy, ::getUserName)
 
     private fun getPlainLabel(message: Message): String? {
         if (message.type != USER_MESSAGE && message.type != REPLY) return null

@@ -16,8 +16,9 @@ const val BLOCKED = "Not sent: this chat waits for a new key, or for you to deci
 const val NO_KEYS = "Not sent: the keys of this chat couldn't be loaded. Try again in a moment"
 const val DAMAGED = "Not sent: the saved keys of this chat are damaged. Use /secure to start again"
 const val TOO_LONG = "Not sent: this is too long to encrypt. Split it into shorter messages"
-private const val NO_MEMBERS =
-    "Not sent: nobody in this group has a secure chat with you. Start one with somebody here, or turn off encryption"
+const val NO_MEMBERS = "Not sent: nobody else can read this chat yet. Let somebody in, or turn off encryption"
+const val NOT_LET_IN = "Not sent: somebody in this group has to let you in first"
+const val NO_COPY = "Not sent: your phone doesn't have the newest key yet. It is asking the others, so try again in a minute"
 
 /** The message is the one for the user */
 class RefusedException(message: String, cause: Throwable? = null) : Exception(message, cause)
@@ -93,6 +94,8 @@ class Outbox(
         }
         SendKey.Blocked -> throw RefusedException(BLOCKED)
         SendKey.NoMembers -> throw RefusedException(NO_MEMBERS)
+        SendKey.NotLetIn -> throw RefusedException(NOT_LET_IN)
+        SendKey.NoCopy -> throw RefusedException(NO_COPY)
         SendKey.None -> if (wasEncrypted) throw RefusedException(NO_KEYS) else withPassword(draft)
     }
 }

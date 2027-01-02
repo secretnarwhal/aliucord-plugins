@@ -14,17 +14,6 @@ class EngineTest {
     private val discord = FakeDiscord()
     private val dm = discord.getDm(ALICE, BOB)
 
-    private fun startGroup(device: KotlinDevice, ms: Long = 90_000) = discord.await(device.engine.start(GROUP), ms)
-
-    /** What the QR codes of one device do on another one */
-    private fun link(from: KotlinDevice, to: KotlinDevice, ms: Long = 90_000) {
-        discord.await(from.engine.prepareLink())
-        var progress: QrProgress? = null
-        for (code in createQrCodes(writeTransfer(discord.await(from.engine.getTransfer(true))))) progress = addQrCode(progress, code)
-        discord.await(to.engine.importTransfer(readQrTransfer(progress!!.transfer!!, from.userId, discord.now)))
-        discord.pass(ms)
-    }
-
     @Test
     fun `one tap starts a secure chat, and it rotates by itself`() {
         val alice = discord.addDevice(ALICE)
@@ -156,36 +145,29 @@ class EngineTest {
     }
 
     @Test
-    fun `groups share one key, and people who leave don't get the next one`() {
-        val alice = discord.addDevice(ALICE)
-        val bob = discord.addDevice(BOB)
-        val carol = discord.addDevice(CAROL)
-        val dave = discord.addDevice(DAVE)
+    fun `a group starts without any 1-to-1 chat, and people who leave don't get the next key`() {
+        val people = listOf(ALICE, BOB, CAROL, DAVE).map { discord.addDevice(it) }
+        val (alice, bob, carol, dave) = people
         assertEquals(PLAIN_RESULT, discord.getProblem(alice, GROUP))
-        assertEquals(SendKey.NoMembers, startGroup(alice))
-        assertFalse(alice.engine.isSecure(GROUP))
+        discord.startGroup(alice)
+        assertEquals("no-members", discord.getProblem(alice, GROUP))
+        assertEquals("not-let-in", discord.getProblem(bob, GROUP))
+        assertEquals(listOf(MemberState.ASKS, MemberState.ASKS, MemberState.ASKS), alice.view.members.map { it.state })
+        assertEquals(3, alice.engine.getAttention(GROUP).count)
 
-        discord.connect(alice, bob)
-        discord.connect(alice, carol)
-        startGroup(alice)
+        discord.letIn(alice, BOB)
+        discord.letIn(alice, CAROL)
         val hello = discord.say(alice, GROUP, "hello")
-        assertEquals("hello", discord.see(bob, GROUP, hello))
-        assertEquals("hello", discord.see(carol, GROUP, hello))
-        assertEquals("MISSING", discord.see(dave, GROUP, hello))
+        assertEquals(listOf("hello", "hello", "MISSING"), listOf(bob, carol, dave).map { discord.see(it, GROUP, hello) })
+        assertEquals("answer", discord.see(carol, GROUP, discord.say(bob, GROUP, "answer")))
 
-        // Dave gets a copy as soon as he has a secure chat with somebody who has the key
-        discord.connect(dave, bob)
-        discord.pass()
-        assertEquals("hello", discord.see(dave, GROUP, hello))
-        assertEquals("answer", discord.see(alice, GROUP, discord.say(bob, GROUP, "answer")))
-
-        discord.channels[GROUP]!!.userIds = listOf(ALICE, BOB, DAVE)
+        discord.setMembers(listOf(ALICE, BOB, DAVE))
         val secret = discord.say(bob, GROUP, "without carol")
         discord.pass()
-        assertEquals("without carol", discord.see(alice, GROUP, secret))
-        assertEquals("without carol", discord.see(dave, GROUP, secret))
-        assertEquals("MISSING", discord.see(carol, GROUP, secret))
-        assertEquals(emptyList<Throwable>(), alice.errors + bob.errors + carol.errors + dave.errors)
+        assertEquals(listOf("without carol", "MISSING", "MISSING"), listOf(alice, carol, dave).map { discord.see(it, GROUP, secret) })
+        assertEquals(emptyList<Throwable>(), people.flatMap { it.errors })
+        // Nothing of this is in the 1:1 chats
+        assertTrue(discord.channels.all { (id, channel) -> id == GROUP || channel.log.isEmpty() })
     }
 
     @Test
@@ -203,7 +185,7 @@ class EngineTest {
         val b = discord.say(bob, GROUP, "b")
         assertEquals(listOf("a", "a"), listOf(bob, carol).map { discord.see(it, GROUP, a) })
         assertEquals(listOf("b", "b"), listOf(alice, carol).map { discord.see(it, GROUP, b) })
-        assertEquals(alice.getRecord(GROUP).group!!.state!!.keyId, bob.getRecord(GROUP).group!!.state!!.keyId)
+        assertEquals(alice.current.keyId, bob.current.keyId)
     }
 
     @Test
@@ -211,12 +193,12 @@ class EngineTest {
         val alice = discord.addDevice(ALICE)
         val bob = discord.addDevice(BOB)
         discord.connect(alice, bob)
-        startGroup(alice)
+        discord.startGroup(alice)
         val old = discord.say(bob, dm, "old")
         val groupOld = discord.say(alice, GROUP, "group")
 
         val phone = discord.addDevice(ALICE)
-        link(alice, phone)
+        discord.link(alice, phone)
         assertEquals("old", discord.see(phone, dm, old))
         assertEquals("group", discord.see(phone, GROUP, groupOld))
 
@@ -225,7 +207,9 @@ class EngineTest {
         discord.pass()
         assertEquals(2L, alice.getSession(dm)!!.epoch)
         assertEquals(phone.getKeyId(dm), alice.getKeyId(dm))
-        assertEquals("me too", discord.see(alice, GROUP, discord.say(phone, GROUP, "me too")))
+        val fromPhone = discord.say(phone, GROUP, "me too")
+        discord.pass(3000)
+        assertEquals("me too", discord.see(alice, GROUP, fromPhone))
 
         discord.await(alice.engine.unlinkDevices(), 90_000)
         discord.pass()
@@ -324,7 +308,7 @@ class EngineTest {
         val bob = discord.addDevice(BOB)
         val carol = discord.addDevice(CAROL)
         discord.connect(alice, bob)
-        startGroup(alice)
+        discord.startGroup(alice)
         val other = discord.addDevice(ALICE)
         for ((device, channelId) in listOf(other to dm, carol to GROUP)) {
             device.engine.onShown(channelId, listOf(discord.say(bob, channelId, "secret")))
@@ -343,7 +327,7 @@ class EngineTest {
         val pc = discord.addDevice(ALICE)
         val phone = discord.addDevice(ALICE)
         val bob = discord.addDevice(BOB)
-        link(pc, phone)
+        discord.link(pc, phone)
         phone.isOnline = false
         discord.connect(pc, bob)
         for (i in 0 until 250) discord.say(if (i % 2 == 1) pc else bob, dm, "$i")
@@ -388,9 +372,9 @@ class EngineTest {
         val pc = discord.addDevice(ALICE).apply { clockDifference = difference }
         val bob = discord.addDevice(BOB)
         discord.connect(pc, bob)
-        startGroup(pc, 5000)
+        discord.await(pc.engine.start(GROUP), 5000)
         val phone = discord.addDevice(ALICE)
-        link(pc, phone, 5000)
+        discord.link(pc, phone, 5000)
         assertEquals("hi", discord.see(bob, GROUP, discord.say(phone, GROUP, "hi")))
         assertEquals("hi", discord.see(bob, dm, discord.say(phone, dm, "hi")))
         assertTrue(listOf(phone, pc, bob).none { "WARNING" in it.events })
@@ -424,7 +408,7 @@ class EngineTest {
         discord.pass()
         assertFalse("WARNING" in phone.events)
         assertEquals("blocked", discord.getProblem(phone, dm))
-        link(pc, phone)
+        discord.link(pc, phone)
         assertEquals("hi", discord.see(bob, dm, discord.say(phone, dm, "hi")))
     }
 
@@ -433,7 +417,7 @@ class EngineTest {
         val pc = discord.addDevice(ALICE)
         val bob = discord.addDevice(BOB)
         val phone = discord.addDevice(ALICE)
-        link(pc, phone)
+        discord.link(pc, phone)
         phone.isOnline = false
         discord.connect(pc, bob)
         phone.isOnline = true
@@ -447,7 +431,7 @@ class EngineTest {
         val bob = discord.addDevice(BOB)
         val carol = discord.addDevice(CAROL)
         discord.connect(alice, bob)
-        startGroup(alice)
+        discord.startGroup(alice)
         assertEquals(2, bob.events.count { it == "SECURED" })
         assertEquals(1, bob.events.count { it == "GROUP_SECURED" })
         assertEquals(0, alice.events.count { it == "GROUP_SECURED" })
@@ -494,6 +478,8 @@ class EngineTest {
     }
 }
 
+private val NO_GROUP_KEY = listOf("no-members", "not-let-in", "no-copy")
+
 /** People write, go offline, restart and delete messages in DMs and a group. In the end everybody can read what the others write */
 class RandomChats(seed: Int, addDevice: (FakeDiscord, Long, String) -> Device = { discord, userId, name -> discord.addDevice(userId, name) }) {
     private val random = createRandom("run $seed")
@@ -507,7 +493,7 @@ class RandomChats(seed: Int, addDevice: (FakeDiscord, Long, String) -> Device = 
 
     private fun canUse(device: Device, channelId: Long) = device.userId in discord.channels.getValue(channelId).userIds
 
-    private fun say(device: Device, channelId: Long, text: String): Pair<RawMessage?, String> {
+    private fun say(device: Device, channelId: Long, text: String): kotlin.Pair<RawMessage?, String> {
         val wasSecure = device.isSecure(channelId)
         val result = discord.trySay(device, channelId, text)
         assertFalse("Sent without a key", wasSecure && result.second == PLAIN_RESULT)
@@ -567,7 +553,7 @@ class RandomChats(seed: Int, addDevice: (FakeDiscord, Long, String) -> Device = 
             if (message == null) {
                 // Two exchanges that crossed each other can need the user
                 val isWaiting = people.any { it.isWaiting(channelId) }
-                assertTrue(problem, problem == PLAIN_RESULT || problem == "no-members" || problem == "blocked" && isWaiting)
+                assertTrue(problem, problem == PLAIN_RESULT || problem == "blocked" && isWaiting || channelId == GROUP && problem in NO_GROUP_KEY)
                 continue
             }
             for (reader in people) {
