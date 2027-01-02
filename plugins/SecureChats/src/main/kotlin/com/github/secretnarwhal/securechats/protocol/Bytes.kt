@@ -11,7 +11,7 @@ class ProtocolException(message: String) : Exception(message)
 
 typealias Random = (length: Int) -> ByteArray
 
-/** "PrivDMv2" as base64, so every message of this version starts with that text */
+/** "PrivDMv2" as base64. Every message of this version starts with that, and Short.kt makes it shorter for the chat */
 val MAGIC = byteArrayOf(0x3e, 0xb8.toByte(), 0xaf.toByte(), 0x0c, 0xcb.toByte(), 0xf6.toByte())
 
 fun concat(vararg parts: ByteArray): ByteArray {

@@ -151,7 +151,7 @@ private class World(
         assertTrue(content.length <= MAX_LENGTH)
         assertTrue("Sent without encryption", isSecureText(content))
         // Base64 always arrives
-        return if (reveal(content) == content) content else treat(content)
+        return if (isBare(content)) content else treat(content)
     }
 
     fun emit(message: Posted) {
@@ -203,7 +203,7 @@ private class World(
 class DeliveryTest {
     private fun create(treatment: String, phrases: List<String> = listOf(DEFAULT_PHRASE)) = World(TREATMENTS.getValue(treatment), phrases)
 
-    private fun isHidden(content: String) = reveal(content) != content
+    private fun isHidden(content: String) = !isBare(content)
 
     private fun checkAll(world: World) = with(world) {
         val expected = ArrayList<String?>()
@@ -382,7 +382,7 @@ class DeliveryTest {
             assertEquals(0, saved.pending.size)
 
             settings = PhraseSettings(isOn = false)
-            assertEquals(text, hide(text))
+            assertEquals(shorten(text), hide(text))
         }
 
     @Test
@@ -396,7 +396,7 @@ class DeliveryTest {
                 delivery.onFailed(CHANNEL, content, false)
             }
             val again = hide(text, phrase = DEFAULT_PHRASE)
-            assertEquals(text, again)
+            assertEquals(shorten(text), again)
             deliver(again)
             pass()
         }
@@ -423,7 +423,26 @@ class DeliveryTest {
             repeat(3) { assertTrue(isHidden(hide(encrypt("x")))) }
             pass()
             val text = encrypt("x")
-            assertEquals(text, hide(text))
+            assertEquals(shorten(text), hide(text))
+        }
+    }
+
+    @Test
+    fun `messages that older versions posted in the long form are the same ones`() {
+        for (isShort in listOf(false, true)) {
+            with(create("removes everything invisible")) {
+                val text = encrypt("first")
+                hide(text)
+                // What was still unknown before the update can be there as base64
+                emit(post(if (isShort) shorten(text) else text))
+                pass(1000)
+                assertEquals(0, saved.pending.size)
+
+                edit(log[0], "second")
+                pass()
+                assertEquals("second", see(log[0]))
+                assertTrue(log[0].content.startsWith(".AQAA"))
+            }
         }
     }
 
@@ -438,7 +457,7 @@ class DeliveryTest {
             val delivery = Delivery(world.promises, platform, ALICE)
             for (name in listOf("one", "two")) {
                 val text = world.encrypt(name)
-                assertEquals(text, world.clock.await(delivery.hideText(CHANNEL, text), if (isHanging) 1000 else 0))
+                assertEquals(shorten(text), world.clock.await(delivery.hideText(CHANNEL, text), if (isHanging) 1000 else 0))
             }
         }
     }

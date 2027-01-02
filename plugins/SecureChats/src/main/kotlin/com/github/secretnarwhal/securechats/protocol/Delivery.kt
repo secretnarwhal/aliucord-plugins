@@ -4,8 +4,8 @@ import java.text.Normalizer
 import java.util.regex.Pattern
 
 // Discord can remove invisible characters, and that can change at any time. So everything that is sent hidden is compared
-// with what Discord made of it. If the message isn't in there anymore, it is replaced with the normal text at once, and the
-// next one is hidden in another way.
+// with what Discord made of it. If the message isn't in there anymore, it is replaced with the short base64 text at once, and
+// the next one is hidden in another way.
 
 /** From Discord's servers, or from an event */
 class SentMessage(
@@ -221,12 +221,13 @@ class Delivery(
         platform.wait(ms).then { if (isStopped || id != checkId) promises.done else check(id) }.whenDone({ }, { platform.onError(it) })
     }
 
-    /** Replaces a message with its base64 text. Everybody can read that, because the encrypted bytes are the same */
+    /** Replaces a message with its short base64 text. Everybody can read that, because the encrypted bytes are the same */
     private fun repair(entry: Undelivered): Promise<Unit> {
         val messageId = entry.messageId!!
         repairs[messageId]?.let { return it }
-        val result = platform.edit(entry.channelId, messageId, entry.text, entry.withPing).map { content ->
-            check(content == entry.text) { "Discord changed an encrypted message" }
+        val short = shorten(entry.text)
+        val result = platform.edit(entry.channelId, messageId, short, entry.withPing).map { content ->
+            check(content == short) { "Discord changed an encrypted message" }
             drop(entry)
         }.recover { error ->
             if (!platform.isGone(error)) throw error
@@ -245,7 +246,7 @@ class Delivery(
         val text = reveal(content)
         val arrived = entries.find { it.text == text }
         if (arrived != null) {
-            if (content == text) return dropUnsent(arrived)
+            if (isBare(content)) return dropUnsent(arrived)
             // The servers could still have something else than what they just said, so this is only believed once it was loaded again
             if (isFetched || content.length <= getWorked(arrived)) {
                 noteResult(arrived, true)
@@ -321,7 +322,7 @@ class Delivery(
     private fun isUnsure() = state.pending.count { platform.now() - it.sentAt > UNKNOWN_MS } >= MAX_UNKNOWN
 
     /**
-     * Resolves with what to send instead of the base64 [text], or with that text if it can't be hidden. Never rejects.
+     * Resolves with what to send instead of the base64 [text], or with its short form if it can't be hidden. Never rejects.
      * [editedId] is 0 for new messages. [phrase] is the one that the message had before
      */
     fun hideText(channelId: Long, text: String, editedId: Long = 0, phrase: String? = null): Promise<String> {
@@ -329,7 +330,7 @@ class Delivery(
         val repaired = repairs[editedId]?.recover { } ?: promises.done
         return repaired.then { hideNow(channelId, text, editedId, phrase) }.recover {
             platform.onError(it)
-            text
+            shorten(text)
         }
     }
 
@@ -342,10 +343,10 @@ class Delivery(
 
         val phrases = platform.getPhrases()
         val isRefused = state.pending.any { it.channelId == channelId && it.hasFailed }
-        if (isStopped || !phrases.isOn || !isSecureText(text) || isRefused || isUnsure()) return promises.resolved(text)
+        if (isStopped || !phrases.isOn || !isSecureText(text) || isRefused || isUnsure()) return promises.resolved(shorten(text))
         val kept = phrase?.takeIf { getPhraseProblem(it) == null }
         val chosen = choose(text, listOfNotNull(kept) + getNextPhrases(phrases, state.lastPhrase) + DEFAULT_PHRASE)
-            ?: return promises.resolved(text)
+            ?: return promises.resolved(shorten(text))
 
         val after = platform.getLastMessageId(channelId) ?: toSnowflake(platform.now() - MAX_DELAY_MS)
         val entry = Undelivered(channelId, text, chosen.content, chosen.method, platform.now(), after, editedId.takeIf { it != 0L })
@@ -358,7 +359,7 @@ class Delivery(
         }.recover { error ->
             platform.onError(error)
             state.pending = state.pending.filter { it !== entry }
-            text
+            shorten(text)
         }
     }
 

@@ -78,8 +78,16 @@ private fun find(content: String): Found? {
     return Found(toBase64(bytes.copyOf(size)), start, end)
 }
 
-/** Returns the base64 text that is hidden in a message, or the message itself if there is none */
-fun reveal(content: String): String = find(content)?.text ?: findSelectors(content) ?: content
+private fun findHidden(content: String) = find(content)?.text ?: findSelectors(content)
+
+/**
+ * Returns the whole base64 text of a message that is hidden or short, and everything else as it is. So the same message is
+ * always the same text
+ */
+fun reveal(content: String): String = findHidden(content) ?: expand(content)
+
+/** Whether nothing is around a message, so others see random letters */
+fun isBare(content: String) = findHidden(content) == null
 
 /** The phrase that a message is hidden in */
 fun getPhrase(content: String): String? {

@@ -150,7 +150,7 @@ fun describeDetails(input: DetailsInput): Details = with(input) {
     val summary = getSummary(input)
     val text = result as? ReadResult.Text
     val opened = listOfNotNull<Decrypted>(text) + openedFiles
-    val raw = if (result == null) content else reveal(content)
+    val raw = if (result == null || isBare(content)) content else reveal(content)
     val main = opened.firstOrNull()
     val rows = if (main == null) {
         emptyList()

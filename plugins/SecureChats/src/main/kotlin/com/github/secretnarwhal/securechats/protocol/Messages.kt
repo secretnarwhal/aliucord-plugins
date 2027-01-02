@@ -2,8 +2,6 @@ package com.github.secretnarwhal.securechats.protocol
 
 import java.security.GeneralSecurityException
 
-private val MAGIC_TEXT = toBase64(MAGIC)
-
 /** 0x20 and 0x21 were the group keys of versions before 1.2, which had no list of who was let in */
 object Type {
     const val TEXT = 0x01
@@ -41,7 +39,7 @@ fun toText(bytes: ByteArray): String {
 
 class Parsed(val type: Int, val bytes: ByteArray)
 
-/** Returns null if the text isn't a message of this version. It can be base64 or invisible */
+/** Returns null if the text isn't a message of this version. It can be base64, short or invisible */
 fun parse(content: String): Parsed? {
     val text = reveal(content)
     if (!text.startsWith(MAGIC_TEXT)) return null
@@ -65,7 +63,7 @@ fun isSecureText(content: String): Boolean {
  */
 fun isHidden(content: String): Boolean {
     val message = parse(content)
-    return message != null && message.type >= 0x10 && reveal(content) == content
+    return message != null && message.type >= 0x10 && isBare(content)
 }
 
 fun header(type: Int) = concat(MAGIC, uint(type.toLong(), 1))

@@ -48,6 +48,8 @@ class CryptoTest {
         assertNull(Crypto.decrypt("", key))
         assertNull(Crypto.decrypt("just a normal message", key))
         assertNull(Crypto.decrypt("a".repeat(60), key))
+        // Messages of SecureChats start with a dot
+        assertNull(Crypto.decrypt(".$encrypted", key))
     }
 
     @Test

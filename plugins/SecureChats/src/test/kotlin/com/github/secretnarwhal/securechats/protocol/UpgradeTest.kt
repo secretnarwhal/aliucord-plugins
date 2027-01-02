@@ -1,6 +1,7 @@
 package com.github.secretnarwhal.securechats.protocol
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -91,7 +92,9 @@ class UpgradeTest {
     fun `everything of a chat is saved`() {
         for (chat in saved["chats"].list()) {
             val old = readChat(fromHex(chat.text("file")), chat.text("user").toLong())
-            val bytes = writeChat(old)
+            assertFalse(old.readsShort)
+            val bytes = writeChat(old.copy(readsShort = true))
+            assertTrue(readChat(bytes, chat.text("user").toLong()).readsShort)
             assertEquals(toHex(bytes), toHex(writeChat(readChat(bytes, chat.text("user").toLong()))))
         }
         val account = Account(ByteArray(32) { 1 }, 5, mapOf(6L to 7L))

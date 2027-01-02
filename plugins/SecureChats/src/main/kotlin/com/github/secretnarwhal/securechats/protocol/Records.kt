@@ -78,6 +78,8 @@ data class ChatRecord(
     val unknownKeyId: String? = null,
     /** Of a 1:1 chat. Discord doesn't know it anymore if the user closed the DM */
     val partnerId: Long? = null,
+    /** Not in what versions before 1.2.3 saved */
+    val readsShort: Boolean = true,
 ) {
     val isSecure get() = dm?.isSecure == true || group?.isSecure == true
 }

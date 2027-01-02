@@ -4,8 +4,9 @@ import java.io.ByteArrayOutputStream
 
 // How chats are saved. New fields go at the end, with a higher version
 
-/** Version 1 was before 1.2, which has other group keys */
-private const val VERSION = 2
+/** Version 1 was before 1.2, which has other group keys, and version 2 before 1.2.3 */
+private const val VERSION = 3
+private const val ACCOUNT_VERSION = 2
 
 fun writeChat(chat: ChatRecord) = Writer().apply {
     int(VERSION)
@@ -24,6 +25,7 @@ fun writeChat(chat: ChatRecord) = Writer().apply {
     optional(chat.secureSince) { long(it) }
     optional(chat.unknownKeyId) { text(it) }
     optional(chat.partnerId) { long(it) }
+    boolean(chat.readsShort)
 }.toByteArray()
 
 fun readChat(bytes: ByteArray, userId: Long): ChatRecord {
@@ -32,7 +34,7 @@ fun readChat(bytes: ByteArray, userId: Long): ChatRecord {
 }
 
 fun writeAccount(account: Account) = Writer().apply {
-    int(VERSION)
+    int(ACCOUNT_VERSION)
     optional(account.linkKey) { bytes(it) }
     optional(account.checked) { long(it) }
     map(account.searched, { long(it) }, { long(it) })
@@ -40,7 +42,7 @@ fun writeAccount(account: Account) = Writer().apply {
 
 fun readAccount(bytes: ByteArray, userId: Long): Account {
     val reader = StorageReader(bytes, userId)
-    if (reader.int() != VERSION) throw ProtocolException("Saved by a newer version")
+    if (reader.int() != ACCOUNT_VERSION) throw ProtocolException("Saved by a newer version")
     return with(reader) {
         Account(optional { bytes() }, optional { long() }, map({ long() }, { long() })).also { end() }
     }
@@ -408,6 +410,7 @@ private class StorageReader(bytes: ByteArray, private val userId: Long) {
             secureSince = optional { long() },
             unknownKeyId = optional { text() },
             partnerId = if (version == 1) null else optional { long() },
+            readsShort = version >= 3 && boolean(),
         )
     }
 

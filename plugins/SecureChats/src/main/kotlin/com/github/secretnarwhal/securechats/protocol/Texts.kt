@@ -86,7 +86,7 @@ fun getProblem(problem: Problem) = when (problem) {
 
 /** What is shown under a message or file of a secure chat. Its [Details] say what is unusual */
 fun getLabel(opened: Decrypted) =
-    if (opened.isOutdated || opened.isWrongTime || opened.isCopy || opened.sharedBy != null) UNUSUAL else ENCRYPTED
+    if (opened.isOutdated || opened.isWrongTime || opened.isCopy) UNUSUAL else ENCRYPTED
 
 /** The text of a message and its files can have different labels */
 fun joinLabels(labels: List<String>): String {

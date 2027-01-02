@@ -424,6 +424,48 @@ class GroupTest {
     }
 
     @Test
+    fun `whoever had a version that couldn't read short messages catches up after the update`() {
+        val test = createTestGroup(ALICE, BOB, CAROL, DAVE)
+        val discord = test.discord
+        val (alice, bob, carol, dave) = test.devices
+        val dm = discord.getDm(ALICE, CAROL)
+        discord.connect(alice, carol)
+        discord.startGroup(alice, bob, carol, dave)
+        for (device in test.devices) discord.say(device, "x")
+        discord.pass(ROTATE_AFTER_MS)
+
+        carol.isOld = true
+        val messages = ArrayList<kotlin.Pair<Long, RawMessage>>()
+
+        // At least one of them is without a phrase
+        fun say(device: KotlinDevice, channelId: Long = GROUP) = repeat(3) {
+            messages += channelId to discord.say(device, channelId, "x")
+            discord.pass()
+        }
+        for (device in listOf(alice, carol)) for (channelId in listOf(GROUP, dm)) say(device, channelId)
+        discord.removeMember(alice, DAVE)
+        for (device in listOf(bob, carol, alice)) say(device)
+        discord.pass(5 * 86_400_000L)
+        assertNotEquals(alice.current.keyId, carol.current.keyId)
+        assertTrue(messages.any { (channelId, message) -> discord.see(carol, channelId, message) != "x" })
+
+        carol.isOld = false
+        for (channelId in carol.disk.keys.toList()) carol.changeSaved(channelId) { it.copy(readsShort = false) }
+        carol.restart()
+        discord.pass()
+        for ((channelId, message) in messages) {
+            for (device in listOf(alice, carol)) assertEquals("x", discord.see(device, channelId, message))
+        }
+        assertEquals(listOf(ALICE, BOB, CAROL), carol.current.allowedIds)
+        discord.assertSame(alice, bob, carol)
+        // The new key that both wanted a week ago
+        for (device in listOf(carol, alice)) say(device, dm)
+        val (first, second) = listOf(alice, carol).map { it.engine.getRecord(dm)!!.dm!!.session!! }
+        assertEquals(2, first.epoch)
+        assertEquals(first.keyId, second.keyId)
+    }
+
+    @Test
     fun `linked devices share a group, also if it was started without anybody else`() {
         val test = createTestGroup(ALICE, BOB)
         val discord = test.discord

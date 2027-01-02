@@ -255,6 +255,9 @@ class KotlinDevice(val discord: FakeDiscord, override val userId: Long, name: St
     var closedDmWith: Long? = null
     var isOff = false
     var mustAsk = false
+
+    /** Has a version that only knows the long form of messages */
+    var isOld = false
     var storage: Storage? = null
 
     var engine = open()
@@ -290,12 +293,12 @@ class KotlinDevice(val discord: FakeDiscord, override val userId: Long, name: St
 
     override fun post(channelId: Long, text: String) = promises.start {
         check(isOnline) { "Offline" }
-        onPost?.invoke(channelId, text) ?: discord.send(channelId, userId, text)
+        onPost?.invoke(channelId, text) ?: discord.send(channelId, userId, if (isOld) expand(text) else text)
         promises.done
     }
 
     override fun fetch(channelId: Long, after: Long?, limit: Int, before: Long?) = promises.start {
-        onFetch?.invoke() ?: promises.resolved(discord.fetch(channelId, this, after, limit, before))
+        onFetch?.invoke() ?: promises.resolved(discord.fetch(channelId, this, after, limit, before).map(::toView))
     }
 
     override fun exists(channelId: Long, messageId: Long) =
@@ -319,11 +322,18 @@ class KotlinDevice(val discord: FakeDiscord, override val userId: Long, name: St
         errors.add(error)
     }
 
-    override fun onMessage(channelId: Long, message: RawMessage) = engine.onMessage(channelId, message)
+    override fun onMessage(channelId: Long, message: RawMessage) = engine.onMessage(channelId, toView(message))
 
     override fun onDeleted(channelId: Long, messageId: Long) = engine.onDeleted(channelId, messageId)
 
-    private fun hideOrNot(text: String) = hide(text, "\uD83D\uDC4B", Method.DENSE) ?: text
+    /** Older versions see text that they don't know instead of short messages */
+    private fun toView(message: RawMessage) = if (isOld && expand(message.text) != message.text) message.copy(text = ".") else message
+
+    private var sent = 0
+
+    /** Not each message has a phrase */
+    private fun hideOrNot(text: String) =
+        (if (sent++ % 3 != 0) hide(text, "\uD83D\uDC4B", Method.DENSE) else null) ?: if (isOld) text else shorten(text)
 
     override fun start(channelId: Long) {
         engine.start(channelId)
@@ -353,7 +363,7 @@ class KotlinDevice(val discord: FakeDiscord, override val userId: Long, name: St
         return { sent }
     }
 
-    override fun read(channelId: Long, message: RawMessage, time: Long) = when (val result = engine.read(channelId, message, time)) {
+    override fun read(channelId: Long, message: RawMessage, time: Long) = when (val result = engine.read(channelId, toView(message), time)) {
         null -> message.text
         is ReadResult.Text -> result.text
         is ReadResult.Failed -> result.problem.name

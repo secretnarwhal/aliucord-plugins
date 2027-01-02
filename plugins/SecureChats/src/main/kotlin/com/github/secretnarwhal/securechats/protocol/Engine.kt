@@ -61,6 +61,9 @@ private const val MAX_QR_KEYS = 400
 
 /** A linked device that has no key yet finds one in the messages of this time, because keys are replaced every week */
 private const val CATCH_UP_MS = ROTATE_AFTER_MS + DAY_MS
+
+/** When messages got a short form. Versions before 1.2.3 skip those, so after an update this device reads everything since then again */
+private val SHORT_SINCE = toSnowflake(1_798_848_000_000)
 const val WRONG_TIME_MS = 10 * 60 * 1000L
 
 /** Hidden messages that were edited don't count, see [RawMessage] */
@@ -159,10 +162,13 @@ class Engine(
 
     private fun checkRunning() = check(!isStopped) { "Stopped" }
 
-    /** Version 1.1 didn't notice who left and came back */
+    /** Older versions skipped some messages, so those are read again */
     private fun reopen(record: ChatRecord): ChatRecord {
-        if (record.cursor == null || record.group?.legacyIds == null) return record
-        return record.copy(cursor = toSnowflake(getTime(record.cursor) - CATCH_UP_MS))
+        var cursor = record.cursor
+        if (cursor != null && !record.readsShort && isAfter(cursor, SHORT_SINCE)) cursor = SHORT_SINCE
+        // Version 1.1 didn't notice who left and came back
+        if (cursor != null && record.group?.legacyIds != null) cursor = toSnowflake(getTime(cursor) - CATCH_UP_MS)
+        return record.copy(cursor = cursor, readsShort = true)
     }
 
     private fun getRuntime(channelId: Long) = runtimes[channelId] ?: Runtime(done).also { runtimes[channelId] = it }
@@ -964,7 +970,7 @@ class Engine(
         if (isStopped || runtime.inFlight.containsKey(text) || count >= MAX_UNSEEN_POSTS) return done
         runtime.inFlight[text] = null
         val result = Promise<Unit>(platform.executor)
-        platform.post(channelId, text).whenDone(
+        platform.post(channelId, shorten(text)).whenDone(
             {
                 runtime.inFlight[text] = now()
                 runtime.posts[text] = count + 1

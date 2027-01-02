@@ -32,7 +32,8 @@ class TextsTest {
     @Test
     fun `the label only says more if that matters for trust`() {
         assertEquals("Encrypted", getLabel(open()))
-        for (unusual in listOf(open(isOutdated = true), open(isWrongTime = true), open(isCopy = true), open(sharedBy = 0))) {
+        assertEquals("Encrypted", getLabel(open(sharedBy = BOB)))
+        for (unusual in listOf(open(isOutdated = true), open(isWrongTime = true), open(isCopy = true))) {
             assertEquals("Encrypted · See details", getLabel(unusual))
         }
     }
@@ -59,6 +60,15 @@ class TextsTest {
         assertEquals("Encrypted message", hidden.phrase)
         assertEquals(RAW, hidden.raw)
         assertTrue(hidden.rows.none { "secret" in it.value })
+
+        // Messages without a phrase are shown as they are, and nobody sees one there
+        val text = encryptText("x", 0, GroupKey(1, "0123456789abcdef", ByteArray(32), 0), Place(GROUP, BOB), createRandom("x"))
+        for (content in listOf(text, shorten(text))) {
+            val bare = describe(content)
+            assertEquals(content, bare.raw)
+            assertNull(bare.phrase)
+            assertTrue("random letters" in bare.rows.last().value)
+        }
     }
 
     @Test

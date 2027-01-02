@@ -32,6 +32,7 @@ import com.github.secretnarwhal.securechats.protocol.getProblem
 import com.github.secretnarwhal.securechats.protocol.needsAnswer
 import com.github.secretnarwhal.securechats.protocol.isSecureText
 import com.github.secretnarwhal.securechats.protocol.parse
+import com.github.secretnarwhal.securechats.protocol.shorten
 import java.util.Collections
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ScheduledThreadPoolExecutor
@@ -54,6 +55,9 @@ private const val LOGIN_DELAY_MS = 500L
 /** What EncryptDMs writes */
 private val PASSWORD_MESSAGE = Pattern.compile("[A-Za-z0-9_+/=-]{38,}")
 private const val MAX_APPROVED = 100
+
+/** Between the saved phrases. The functions of Kotlin for this don't work with Discord's classes */
+private val LINE_BREAK = Pattern.compile("\n")
 
 /** The user waits for this, so it is shorter than what Discord's requests can take */
 private const val SEND_LIMIT_MS = 15_000L
@@ -148,7 +152,7 @@ class Chats(
     var phrases: PhraseSettings
         get() = PhraseSettings(
             settings.getBool(USE_PHRASES, true),
-            settings.getString(PHRASES, DEFAULT_PHRASE).split('\n'),
+            LINE_BREAK.split(settings.getString(PHRASES, DEFAULT_PHRASE), -1).toList(),
             settings.getBool(SHUFFLE_PHRASES, false),
         )
         set(value) {
@@ -403,11 +407,11 @@ class Chats(
     // Hiding messages in phrases
 
     /**
-     * Resolves with the base64 [text] inside of a phrase, or with the text itself if it can't be hidden. [phrase] is the one that
+     * Resolves with the base64 [text] inside of a phrase, or with its short form if it can't be hidden. [phrase] is the one that
      * it had before
      */
     fun hide(channelId: Long, text: String, editedId: Long, phrase: String?): Promise<String> =
-        current?.delivery?.hideText(channelId, text, editedId, phrase) ?: promises.resolved(text)
+        current?.delivery?.hideText(channelId, text, editedId, phrase) ?: promises.resolved(shorten(text))
 
     private fun withDelivery(action: (Delivery) -> Unit) {
         val delivery = current?.delivery ?: return
