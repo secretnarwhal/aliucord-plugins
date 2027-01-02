@@ -27,6 +27,7 @@ class SecureChats : Plugin() {
         val chats: Chats,
         val files: Files,
         val previews: LinkPreviews,
+        val rendering: Rendering,
         val sending: Sending,
         val notifications: Notifications,
         val button: ChatButton,
@@ -41,10 +42,11 @@ class SecureChats : Plugin() {
         val player = Player(web)
         val files = Files(context, chats, player, logger, ::refresh)
         val previews = LinkPreviews(context, web, player, ::signAgain, ::refresh)
+        val rendering = Rendering(chats, files, previews, patcher, logger, ::openDetails)
         val sending = Sending(chats, files, patcher, logger, ::openChat)
         val notifications = Notifications(chats, patcher)
         val button = ChatButton(chats, patcher, logger, ::openChat)
-        running = Running(chats, files, previews, sending, notifications, button)
+        running = Running(chats, files, previews, rendering, sending, notifications, button)
 
         // First, so that nothing is sent unencrypted if something else fails
         sending.start()
@@ -53,7 +55,7 @@ class SecureChats : Plugin() {
         if (!tryStart(Receiving(chats, patcher, logger)::start)) chats.isBroken = true
         tryStart { player.start(patcher) }
         tryStart(previews::start)
-        tryStart(Rendering(chats, files, previews, patcher, logger, ::openDetails)::start)
+        tryStart(rendering::start)
         tryStart(files::start)
         tryStart(button::start)
         commands.registerCommand("secure", SECURE_TEXT, emptyList()) {
@@ -79,6 +81,7 @@ class SecureChats : Plugin() {
         running?.chats?.stop()
         running?.files?.stop()
         running?.previews?.stop()
+        running?.rendering?.stop()
         running?.button?.stop()
         running = null
         refreshMessages()

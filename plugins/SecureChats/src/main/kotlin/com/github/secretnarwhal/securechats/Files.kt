@@ -82,13 +82,23 @@ private fun InputStream.readUpTo(limit: Int): ByteArray {
     }
 }
 
+/** What is shown instead of a file that isn't decrypted */
+enum class Waiting(val text: String) {
+    LOADING("Loading…"),
+    FAILED("Couldn't load this file. Tap to try again"),
+    TOO_BIG("Encrypted file. Tap to open"),
+}
+
+/** How a file looks in the chat. [waiting] is null if it's decrypted */
+class ShownFile(val attachment: MessageAttachment, val waiting: Waiting? = null)
+
 /** Encrypts files that are sent, and loads and decrypts those of others. Decrypted ones are only kept until the next start */
 class Files(
     private val context: Context,
     private val chats: Chats,
     private val player: Player,
     private val logger: Logger,
-    private val onOpened: () -> Unit,
+    private val onChanged: () -> Unit,
 ) {
     private class OpenedAttachment(
         val attachment: MessageAttachment,
@@ -103,6 +113,9 @@ class Files(
         override val isOutdated = found.isOutdated
         override val isCopy = false
         override val sharedBy = found.sharedBy
+
+        /** Android can delete cached files at any time */
+        val isThere get() = file.isFile && Uri.parse(attachment.url).path?.let { File(it).isFile } == true
     }
 
     private val sealedFiles = File(context.cacheDir, "securechats-sealed")
@@ -111,13 +124,22 @@ class Files(
 
     /** Messages by the id of their attachments */
     private val messages = ConcurrentHashMap<Long, Message>()
+
+    /** When it was tried the last time */
     private val failed = ConcurrentHashMap<Long, Long>()
     private val loading: MutableSet<Long> = Collections.synchronizedSet(HashSet<Long>())
+
+    /** The ones that were tapped */
+    private val requested: MutableSet<Long> = Collections.synchronizedSet(HashSet<Long>())
+
+    /** The ones that aren't from secure chats, for example from EncryptDMs */
+    private val foreign: MutableSet<Long> = Collections.synchronizedSet(HashSet<Long>())
 
     /** One after the other, because a file needs several times its size in memory */
     private val loader = Executors.newSingleThreadExecutor()
 
-    fun start() = Utils.threadPool.execute {
+    /** Before any file is loaded, so that no new ones are deleted */
+    fun start() = loader.execute {
         deleteFiles(openedFiles)
         // Discord may still have to send the others again
         for (file in sealedFiles.listFiles().orEmpty()) {
@@ -130,6 +152,8 @@ class Files(
         opened.clear()
         messages.clear()
         failed.clear()
+        requested.clear()
+        foreign.clear()
         deleteFiles(openedFiles)
     }
 
@@ -184,15 +208,18 @@ class Files(
 
     // Receiving
 
-    /** The decrypted file, or null if it isn't there yet. Then it is loaded, and [onOpened] is called after that */
-    fun open(message: Message, attachment: MessageAttachment): MessageAttachment? {
-        if (!isSealed(attachment) || chats.engine?.getRecord(message.channelId) == null) return null
+    /** Returns null if Discord can show it. Loads the file if it isn't there yet, and [onChanged] is called after that */
+    fun show(message: Message, attachment: MessageAttachment): ShownFile? {
         val id = attachment.id
-        opened[id]?.let { return it.attachment }
+        if (!isSealed(attachment) || id in foreign || chats.engine?.getRecord(message.channelId) == null) return null
+        opened[id]?.let { if (it.isThere) return ShownFile(it.attachment) else opened.remove(id) }
         messages[id] = message
-        val lastFailure = failed[id] ?: 0
-        if (attachment.size <= MAX_AUTOMATIC_BYTES && System.currentTimeMillis() - lastFailure > FAILED_DELAY_MS) load(message, attachment) { }
-        return null
+
+        val failedAt = failed[id]
+        val isWanted = attachment.size <= MAX_AUTOMATIC_BYTES || id in requested
+        if (isWanted && (failedAt == null || System.currentTimeMillis() - failedAt > FAILED_DELAY_MS)) load(message, attachment)
+        val waiting = if (failedAt != null) Waiting.FAILED else if (isWanted) Waiting.LOADING else Waiting.TOO_BIG
+        return ShownFile(attachment.with("filename", waiting.text), waiting)
     }
 
     fun getLabels(message: Message) = getOpened(message).map { getLabel(it) }
@@ -211,44 +238,51 @@ class Files(
     fun onTap(attachment: MessageAttachment): Boolean {
         // Discord can show the pictures and videos
         if (find(attachment.url) != null) return attachment.width == null && save(attachment.url)
-        val message = messages[attachment.id] ?: return false
-        Utils.showToast("Decrypting…")
-        load(message, attachment) { isDone ->
-            if (!isDone) Utils.showToast("The file couldn't be loaded, or has a different key")
-        }
+        val id = attachment.id
+        val message = messages[id] ?: return false
+        // The one that was tapped has another name
+        val original = message.attachments.orEmpty().find { it.id == id }
+        if (original == null || id in foreign) return false
+        requested.add(id)
+        failed.remove(id)
+        load(message, original)
+        onChanged()
         return true
     }
 
-    private fun load(message: Message, attachment: MessageAttachment, onDone: (Boolean) -> Unit) {
+    private fun load(message: Message, attachment: MessageAttachment) {
         val id = attachment.id
         if (!loading.add(id)) return
         loader.execute {
-            try {
-                val result = download(message, attachment)?.let { decrypt(message, attachment, it) }
-                if (result == null) failed[id] = System.currentTimeMillis() else opened[id] = result
-                onDone(result != null)
+            val result = try {
+                download(message, attachment)?.let { decrypt(message, attachment, it) }
             } catch (e: Throwable) {
                 logger.warn("A file couldn't be opened", e)
-                failed[id] = System.currentTimeMillis()
-                onDone(false)
-            } finally {
-                loading.remove(id)
+                null
             }
-            if (opened.containsKey(id)) onOpened()
+            val isNew = if (result == null) {
+                failed.put(id, System.currentTimeMillis()) == null
+            } else {
+                failed.remove(id)
+                opened.put(id, result) == null
+            }
+            loading.remove(id)
+            // Drawing everything again loads the ones that failed again, which would never end
+            if (isNew) onChanged()
         }
     }
 
     /** Returns null if there is no key for it */
     private fun download(message: Message, attachment: MessageAttachment): ByteArray? = try {
-        download(message, attachment.url)
+        download(message, attachment.id, attachment.url)
     } catch (_: Http.HttpException) {
         // The links only work for a day
         val current = load(RestAPI.api.getChannelMessagesAround(message.channelId, 1, message.id)).find { it.o() == message.id }
         val url = current?.d().orEmpty().find { it.id == attachment.id }?.url ?: throw IOException("The file was deleted")
-        download(message, url)
+        download(message, attachment.id, url)
     }
 
-    private fun download(message: Message, url: String): ByteArray? {
+    private fun download(message: Message, attachmentId: Long, url: String): ByteArray? {
         val uri = Uri.parse(url)
         if (uri.scheme != "https" || uri.host !in HOSTS) throw IOException("The file isn't on Discord's server")
         return Http.Request(url).setFollowRedirects(false).setRequestTimeout(TIMEOUT_MS).execute().use {
@@ -256,7 +290,9 @@ class Files(
             val stream = it.stream()
             val head = stream.readUpToHeader()
             // Without the key the rest isn't needed
-            val found = chats.engine?.openFile(message.channelId, message.author?.id ?: 0, head, getTime(message))
+            val engine = chats.engine ?: throw IllegalStateException("The keys aren't there anymore")
+            val found = engine.openFile(message.channelId, message.author?.id ?: 0, head, getTime(message))
+            if (found == null) foreign.add(attachmentId)
             if (found?.key == null) null else concat(head, stream.readUpTo(MAX_BYTES + OVERHEAD_BYTES))
         }
     }

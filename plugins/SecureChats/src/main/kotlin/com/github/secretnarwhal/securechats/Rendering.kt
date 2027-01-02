@@ -56,6 +56,7 @@ class Rendering(
 ) {
     /** What to write under the message that is drawn right now */
     private val label = ThreadLocal<String>()
+    private val waitingFiles = WaitingFiles()
 
     fun start() {
         for (install in listOf(::showMessages, ::showReplies, ::showActions, ::showFiles, ::openFiles, ::showPreviews)) {
@@ -66,6 +67,8 @@ class Rendering(
             }
         }
     }
+
+    fun stop() = waitingFiles.stop()
 
     private fun before(method: Member, callback: (MethodHookParam) -> Unit) {
         patcher.patch(
@@ -174,10 +177,21 @@ class Rendering(
     private fun showFiles() {
         val configure = WidgetChatListAdapterItemAttachment::class.java
             .getDeclaredMethod("onConfigure", Int::class.javaPrimitiveType!!, ChatListEntry::class.java)
+        var waiting: Waiting? = null
         before(configure) { param ->
+            waiting = null
             val entry = param.args[1] as AttachmentEntry
-            files.open(entry.message, entry.attachment)?.let { param.args[1] = entry.with("attachment", it) }
+            val shown = files.show(entry.message, entry.attachment) ?: return@before
+            waiting = shown.waiting
+            param.args[1] = entry.with("attachment", shown.attachment)
         }
+        patcher.patch(configure, Hook { param ->
+            try {
+                waitingFiles.show(param.thisObject as WidgetChatListAdapterItemAttachment, waiting)
+            } catch (e: Throwable) {
+                logger.error("A file can't be shown", e)
+            }
+        })
     }
 
     private fun openFiles() {
