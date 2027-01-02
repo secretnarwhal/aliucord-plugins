@@ -1710,7 +1710,7 @@ class Engine(
         return try {
             val sealed = readText(parsed.bytes)
             val keys = getKeys(channelId, sealed.keyId, time)
-            if (keys.isEmpty()) return ReadResult.Failed(Problem.MISSING)
+            if (keys.isEmpty()) return ReadResult.Failed(Problem.MISSING, sealed.epoch)
             for (found in keys) {
                 val result = tryDecrypt(parsed.bytes, found.key, Place(channelId, message.senderId), message.id) ?: continue
                 if (found.sharedBy != null) proven.add(found.key.secret)
@@ -1725,7 +1725,7 @@ class Engine(
                     sharedBy = found.sharedBy,
                 )
             }
-            ReadResult.Failed(Problem.INVALID)
+            ReadResult.Failed(Problem.INVALID, sealed.epoch)
         } catch (_: Exception) {
             ReadResult.Failed(Problem.INVALID)
         }
@@ -1750,6 +1750,13 @@ class Engine(
         val header = readFileHeader(head) ?: return null
         val found = getKeys(channelId, header.keyId, time).firstOrNull() ?: return OpenedFile(null, header.epoch, false, null)
         return OpenedFile(startFile(found.key, Place(channelId, senderId)), header.epoch, found.isOutdated, found.sharedBy)
+    }
+
+    /** Whether the user compared codes with this person. Those of a group are about everybody in it */
+    fun isVerified(channelId: Long, memberId: Long) = if (isGroup(channelId)) {
+        getGroupView(channelId).members.any { it.id == memberId && it.state == MemberState.VERIFIED }
+    } else {
+        records[channelId]?.dm?.isVerified == true
     }
 
     /** Whether an unencrypted message of this time should have been encrypted */

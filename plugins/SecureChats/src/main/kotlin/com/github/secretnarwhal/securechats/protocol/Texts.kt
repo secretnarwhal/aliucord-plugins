@@ -53,9 +53,11 @@ fun describeOffer(offer: Offer, dm: DmState, name: String): Warning {
 }
 
 const val PLAIN = "Not encrypted"
+private const val ENCRYPTED = "Encrypted"
+private const val SEE_DETAILS = "$ENCRYPTED · See details"
 
 /** Somebody who knows the password could have written it */
-const val PASSWORD_ONLY = "Password only"
+const val PASSWORD_ONLY = "Encrypted · Password only"
 
 /** Shown once when somebody writes in a group where nobody else is let in */
 const val UNREAD =
@@ -70,7 +72,6 @@ fun getProblem(problem: Problem) = when (problem) {
 
 /** What the user should know before trusting a message or file of a secure chat. Usually nothing */
 fun getNotes(
-    time: Long,
     isOutdated: Boolean,
     isWrongTime: Boolean,
     isCopy: Boolean = false,
@@ -78,13 +79,19 @@ fun getNotes(
     getName: (Long) -> String,
 ): List<String> = listOfNotNull(
     if (isOutdated) "Old key: somebody who stole it could have written this" else null,
-    if (isWrongTime) "Written on ${DateFormat.getDateTimeInstance().format(Date(time))}" else null,
+    if (isWrongTime) "Wrong time: Discord shows a different one" else null,
     sharedBy?.let { "Shared by ${if (it == 0L) "somebody in this group" else getName(it)}" },
     if (isCopy) "Copy of an earlier message" else null,
 )
 
-/** What is shown under a message or file of a secure chat */
-fun getLabel(notes: List<String>) = (listOf("Encrypted") + notes).joinToString(" · ")
+/** What is shown under a message or file of a secure chat. Its details have the [notes] */
+fun getLabel(notes: List<String>) = if (notes.isEmpty()) ENCRYPTED else SEE_DETAILS
+
+/** The text of a message and its files can have different labels */
+fun joinLabels(labels: List<String>): String {
+    val isUnusual = labels.any { it.startsWith("$ENCRYPTED · ") }
+    return labels.distinct().filter { it != ENCRYPTED || !isUnusual }.joinToString(", ")
+}
 
 /** How something is colored. It always has an icon and a text too */
 enum class Tone { GOOD, WAITING, QUESTION, WARNING, MUTED }
@@ -317,3 +324,41 @@ private val ORDER = listOf(
 
 /** First the ones who can read this chat */
 fun sortMembers(members: List<Member>) = members.sortedBy { ORDER.indexOf(it.state) }
+
+// The details of a message
+
+private fun formatTime(time: Long) = DateFormat.getDateTimeInstance().format(Date(time))
+
+/** What is known about the encryption of a text or file. Never has the key itself */
+class Details(
+    val status: Status,
+    val warnings: List<String> = emptyList(),
+    val facts: List<String> = emptyList(),
+    /** Whether it was decrypted. Everything else could be from anybody */
+    val isOpened: Boolean = false,
+)
+
+fun describePlain(isFile: Boolean) =
+    Details(Status(if (isFile) "Not encrypted: Discord can open this file" else "Not encrypted: Discord can read this message", Tone.WARNING))
+
+fun describePassword() =
+    Details(Status("Encrypted with a password only. Everybody who knows it could have written this message", Tone.WAITING))
+
+/** [epoch] is the number of its key */
+fun describeEncrypted(isFile: Boolean, epoch: Long, time: Long, notes: List<String>) = Details(
+    Status(if (isFile) "Encrypted: Discord can't open this file" else "Encrypted: Discord can't read this message", Tone.GOOD),
+    notes,
+    listOf("Key number: $epoch", "${if (isFile) "Encrypted" else "Written"} on ${formatTime(time)}"),
+    isOpened = true,
+)
+
+/** [problem] says why it can't be read */
+fun describeFailed(problem: String, epoch: Long? = null) =
+    Details(Status(problem, Tone.WARNING), facts = listOfNotNull(epoch?.let { "Key number: $it" }))
+
+/** [name] is null if the user wrote it */
+fun describeSender(name: String?, isVerified: Boolean) = when {
+    name == null -> Status("Sent with your account", Tone.MUTED)
+    isVerified -> Status("$name is verified, because you compared codes", Tone.GOOD)
+    else -> Status("$name isn't verified. Compare codes to be sure that it's really them", Tone.MUTED)
+}

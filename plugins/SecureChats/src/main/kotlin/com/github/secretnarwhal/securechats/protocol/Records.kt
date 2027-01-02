@@ -97,7 +97,8 @@ sealed class ReadResult {
         val sharedBy: Long?,
     ) : ReadResult()
 
-    class Failed(val problem: Problem) : ReadResult()
+    /** [epoch] is null if it has no key */
+    class Failed(val problem: Problem, val epoch: Long? = null) : ReadResult()
 }
 
 /** What is needed to decrypt a file. [key] is null if this device doesn't have it */

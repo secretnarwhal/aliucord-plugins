@@ -7,6 +7,7 @@ import com.aliucord.Utils
 import com.aliucord.api.SettingsAPI
 import com.discord.models.message.Message
 import com.github.secretnarwhal.securechats.protocol.Attention
+import com.github.secretnarwhal.securechats.protocol.Details
 import com.github.secretnarwhal.securechats.protocol.Engine
 import com.github.secretnarwhal.securechats.protocol.Event
 import com.github.secretnarwhal.securechats.protocol.GroupState
@@ -17,6 +18,12 @@ import com.github.secretnarwhal.securechats.protocol.Promises
 import com.github.secretnarwhal.securechats.protocol.RawMessage
 import com.github.secretnarwhal.securechats.protocol.ReadResult
 import com.github.secretnarwhal.securechats.protocol.Sender
+import com.github.secretnarwhal.securechats.protocol.Status
+import com.github.secretnarwhal.securechats.protocol.describeEncrypted
+import com.github.secretnarwhal.securechats.protocol.describeFailed
+import com.github.secretnarwhal.securechats.protocol.describePassword
+import com.github.secretnarwhal.securechats.protocol.describePlain
+import com.github.secretnarwhal.securechats.protocol.describeSender
 import com.github.secretnarwhal.securechats.protocol.getLabel
 import com.github.secretnarwhal.securechats.protocol.getNotes
 import com.github.secretnarwhal.securechats.protocol.getProblem
@@ -372,19 +379,48 @@ class Chats(
 
     fun show(message: Message): Shown? {
         val engine = engine ?: return null
-        val time = getTime(message)
-        return when (val result = engine.read(message.channelId, toRaw(message), time)) {
-            is ReadResult.Text -> Shown(result.text, getTextLabel(result))
+        return when (val result = read(engine, message)) {
+            is ReadResult.Text -> Shown(result.text, getLabel(getTextNotes(result)))
             is ReadResult.Failed -> Shown(null, getProblem(result.problem))
-            null -> if (engine.isUnexpectedlyPlain(message.channelId, time)) getPlainLabel(message)?.let { Shown(null, it) } else null
+            null -> if (engine.isUnexpectedlyPlain(message.channelId, getTime(message))) getPlainLabel(message)?.let { Shown(null, it) } else null
         }
     }
 
-    private fun getTextLabel(result: ReadResult.Text) =
-        getLabel(getNotes(result.time, result.isOutdated, result.isWrongTime, result.isCopy, result.sharedBy, ::getUserName))
+    private fun read(engine: Engine, message: Message) = engine.read(message.channelId, toRaw(message), getTime(message))
+
+    private fun getTextNotes(result: ReadResult.Text) =
+        getNotes(result.isOutdated, result.isWrongTime, result.isCopy, result.sharedBy, ::getUserName)
+
+    /** Whether somebody could want to know how this message is encrypted */
+    fun hasDetails(message: Message): Boolean {
+        val channelId = message.channelId
+        if (engine == null || isPublic(channelId) || !isWritten(message)) return false
+        return isEncrypting(channelId) || isSecureText(message.content.orEmpty()) || message.attachments.orEmpty().any { isSealed(it) }
+    }
+
+    /** About the text, not the files */
+    fun describe(message: Message): Details? {
+        val content = message.content.orEmpty()
+        val engine = engine
+        if (engine == null || content.isEmpty()) return null
+        return when (val result = read(engine, message)) {
+            is ReadResult.Text -> describeEncrypted(false, result.epoch, result.time, getTextNotes(result))
+            is ReadResult.Failed -> describeFailed(getProblem(result.problem), result.epoch)
+            null -> if (passwords.decrypt(content) == null) describePlain(false) else describePassword()
+        }
+    }
+
+    fun describeAuthor(message: Message): Status {
+        val userId = message.author?.id ?: 0
+        val name = if (userId == getMyId()) null else getUserName(userId)
+        return describeSender(name, engine?.isVerified(message.channelId, userId) == true)
+    }
+
+    /** Not by Discord itself, for example when somebody joins */
+    private fun isWritten(message: Message) = message.type == USER_MESSAGE || message.type == REPLY
 
     private fun getPlainLabel(message: Message): String? {
-        if (message.type != USER_MESSAGE && message.type != REPLY) return null
+        if (!isWritten(message)) return null
         val content = message.content.orEmpty()
         if (content.isNotEmpty()) return if (passwords.decrypt(content) == null) PLAIN else PASSWORD_ONLY
         val attachments = message.attachments.orEmpty()

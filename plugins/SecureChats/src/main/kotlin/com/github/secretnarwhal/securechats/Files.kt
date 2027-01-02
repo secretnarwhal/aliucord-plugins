@@ -20,11 +20,17 @@ import com.discord.models.message.Message
 import com.discord.utilities.attachments.AttachmentUtilsKt
 import com.discord.utilities.rest.RestAPI
 import com.github.secretnarwhal.securechats.previews.Player
+import com.github.secretnarwhal.securechats.protocol.Details
 import com.github.secretnarwhal.securechats.protocol.FILE_HEADER_BYTES
 import com.github.secretnarwhal.securechats.protocol.FileContent
 import com.github.secretnarwhal.securechats.protocol.MessageKey
+import com.github.secretnarwhal.securechats.protocol.Status
+import com.github.secretnarwhal.securechats.protocol.Tone
 import com.github.secretnarwhal.securechats.protocol.WRONG_TIME_MS
 import com.github.secretnarwhal.securechats.protocol.concat
+import com.github.secretnarwhal.securechats.protocol.describeEncrypted
+import com.github.secretnarwhal.securechats.protocol.describeFailed
+import com.github.secretnarwhal.securechats.protocol.describePlain
 import com.github.secretnarwhal.securechats.protocol.getLabel
 import com.github.secretnarwhal.securechats.protocol.getNotes
 import com.github.secretnarwhal.securechats.protocol.openFile
@@ -45,6 +51,8 @@ import kotlin.math.abs
 private const val EXTENSION = "vcenc"
 private const val SPOILER = "SPOILER_"
 private const val FAILED_FILE = "Not sent: a file couldn't be encrypted. It may be too big"
+private const val FAILED_TO_OPEN = "The file couldn't be loaded, or has a different key"
+private const val NOT_LOADED = "The file isn't loaded yet. Tap it to open it"
 private const val OLD_FILE = "Not sent: the files were encrypted with an older key. Attach them again"
 
 /** All of it has to be in the memory at once */
@@ -86,7 +94,15 @@ class Files(
     private val logger: Logger,
     private val onOpened: () -> Unit,
 ) {
-    private class Opened(val attachment: MessageAttachment, val label: String, val file: File, val name: String)
+    private class Opened(
+        val attachment: MessageAttachment,
+        val file: File,
+        val name: String,
+        val epoch: Long,
+        val time: Long,
+        /** See [getNotes] */
+        val notes: List<String>,
+    )
 
     private val sealedFiles = File(context.cacheDir, "securechats-sealed")
     private val openedFiles = File(context.cacheDir, "securechats-opened")
@@ -178,7 +194,18 @@ class Files(
         return null
     }
 
-    fun getLabels(message: Message) = message.attachments.orEmpty().mapNotNull { opened[it.id]?.label }.distinct()
+    fun getLabels(message: Message) = message.attachments.orEmpty().mapNotNull { file -> opened[file.id]?.let { getLabel(it.notes) } }
+
+    fun describe(attachment: MessageAttachment): Details {
+        if (!isSealed(attachment)) return describePlain(true)
+        val id = attachment.id
+        val found = opened[id]
+        return when {
+            found != null -> describeEncrypted(true, found.epoch, found.time, found.notes)
+            failed.containsKey(id) -> describeFailed(FAILED_TO_OPEN)
+            else -> Details(Status(NOT_LOADED, Tone.WAITING))
+        }
+    }
 
     /** Returns whether this took care of it */
     fun onTap(attachment: MessageAttachment): Boolean {
@@ -187,7 +214,7 @@ class Files(
         val message = messages[attachment.id] ?: return false
         Utils.showToast("Decrypting…")
         load(message, attachment) { isDone ->
-            if (!isDone) Utils.showToast("The file couldn't be loaded, or has a different key")
+            if (!isDone) Utils.showToast(FAILED_TO_OPEN)
         }
         return true
     }
@@ -267,8 +294,8 @@ class Files(
             .with("width", media?.width)
             .with("height", media?.height)
         val isWrongTime = abs(time - content.time) > WRONG_TIME_MS
-        val notes = getNotes(content.time, found.isOutdated, isWrongTime, sharedBy = found.sharedBy, getName = ::getUserName)
-        return Opened(shown, getLabel(notes), file, name)
+        val notes = getNotes(found.isOutdated, isWrongTime, sharedBy = found.sharedBy, getName = ::getUserName)
+        return Opened(shown, file, name, found.epoch, content.time, notes)
     }
 
     // Saving

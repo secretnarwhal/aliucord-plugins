@@ -4,7 +4,10 @@ import android.content.Context
 import com.aliucord.Utils
 import com.aliucord.annotations.AliucordPlugin
 import com.aliucord.entities.Plugin
+import com.aliucord.widgets.BottomSheet
+import com.discord.models.message.Message
 import com.github.secretnarwhal.securechats.menu.ChatButton
+import com.github.secretnarwhal.securechats.menu.DetailsSheet
 import com.github.secretnarwhal.securechats.menu.SecureChatSheet
 import com.github.secretnarwhal.securechats.previews.LinkPreviews
 import com.github.secretnarwhal.securechats.previews.Player
@@ -49,7 +52,7 @@ class SecureChats : Plugin() {
         if (!tryStart(Receiving(chats, patcher, logger)::start)) chats.isBroken = true
         tryStart { player.start(patcher) }
         tryStart(previews::start)
-        tryStart(Rendering(chats, files, previews, patcher, logger)::start)
+        tryStart(Rendering(chats, files, previews, patcher, logger, ::openDetails)::start)
         tryStart(files::start)
         tryStart(button::start)
         commands.registerCommand("secure", SECURE_TEXT, emptyList()) {
@@ -86,13 +89,17 @@ class SecureChats : Plugin() {
     /** For EncryptDMs: whether this is encrypted already */
     fun isSecureMessage(content: String): Boolean = isSecureText(content)
 
-    private fun openChat(channelId: Long) {
+    private fun openChat(channelId: Long) = openSheet { SecureChatSheet(it.chats, logger, channelId) }
+
+    private fun openDetails(message: Message) = openSheet { DetailsSheet(it.chats, it.files, message) }
+
+    private fun openSheet(create: (Running) -> BottomSheet) {
         Utils.mainThread.post {
-            val chats = running?.chats ?: return@post
+            val running = running ?: return@post
             val manager = Utils.appActivity.supportFragmentManager
             // There is no window while Discord is in the background
             if (manager.isStateSaved || manager.findFragmentByTag(SHEET) != null) return@post
-            SecureChatSheet(chats, logger, channelId).show(manager, SHEET)
+            create(running).show(manager, SHEET)
         }
     }
 

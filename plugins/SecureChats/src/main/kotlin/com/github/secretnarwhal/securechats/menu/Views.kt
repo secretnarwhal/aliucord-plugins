@@ -39,6 +39,7 @@ private const val SUMMARY_ICON_SIZE = 32
 // Discord's style leaves 6 dp free above and below a button
 private const val BUTTON_HEIGHT = 48
 private const val BUTTON_GAP = 4
+private const val RAW_LINES = 4
 private const val CARD_RADIUS = 8f
 
 enum class ButtonStyle(val id: Int) {
@@ -92,6 +93,14 @@ class Views(private val context: Context, private val parent: ViewGroup) {
         val view = title(lines.joinToString("\n"))
         view.typeface = Typeface.MONOSPACE
         view.gravity = Gravity.CENTER_HORIZONTAL
+    }
+
+    /** Something for computers, which can be very long */
+    fun raw(text: String) {
+        val view = hint(text)
+        view.typeface = Typeface.MONOSPACE
+        view.maxLines = RAW_LINES
+        view.ellipsize = TextUtils.TruncateAt.END
     }
 
     fun switch(text: String, details: String, isOn: Boolean, onChange: (Boolean) -> Unit) {

@@ -5,6 +5,9 @@ import android.net.Uri
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
+import android.view.View
+import android.view.ViewGroup
+import android.widget.TextView
 import com.aliucord.Logger
 import com.aliucord.api.PatcherAPI
 import com.aliucord.patcher.Hook
@@ -25,13 +28,18 @@ import com.discord.widgets.chat.list.entries.ChatListEntry
 import com.discord.widgets.chat.list.entries.MessageEntry
 import com.discord.widgets.chat.list.utils.EmbeddedMessageParser
 import com.facebook.drawee.span.DraweeSpanStringBuilder
+import com.github.secretnarwhal.securechats.menu.ShieldIcon
+import com.github.secretnarwhal.securechats.menu.dp
 import com.github.secretnarwhal.securechats.previews.LinkPreviews
 import com.github.secretnarwhal.securechats.previews.createEmbed
+import com.github.secretnarwhal.securechats.protocol.joinLabels
 import com.lytefast.flexinput.R
 import de.robv.android.xposed.XC_MethodHook.MethodHookParam
 import java.lang.reflect.Member
 
 private const val LABEL_SIZE = 0.75f
+private const val ICON_SIZE = 24
+private const val DETAILS = "Encryption details"
 private const val SUPPRESS_EMBEDS = 1L shl 2
 
 /** The parameter of Discord's setting for previews */
@@ -44,6 +52,7 @@ class Rendering(
     private val previews: LinkPreviews,
     private val patcher: PatcherAPI,
     private val logger: Logger,
+    private val openDetails: (Message) -> Unit,
 ) {
     /** What to write under the message that is drawn right now */
     private val label = ThreadLocal<String>()
@@ -84,7 +93,7 @@ class Rendering(
             val entry = param.args[1] as MessageEntry
             val shown = chats.show(entry.message)
             val labels = listOfNotNull(shown?.label) + files.getLabels(entry.message)
-            if (labels.isNotEmpty()) label.set(labels.distinct().joinToString(", "))
+            if (labels.isNotEmpty()) label.set(joinLabels(labels))
             if (shown?.text != null) param.args[1] = entry.with("message", entry.message.with("content", shown.text))
         }
         patcher.patch(processText, Hook { label.remove() })
@@ -122,14 +131,44 @@ class Rendering(
         }
     }
 
-    /** For editing and copying */
+    /** For editing and copying, and for the details */
     private fun showActions() {
         val model = WidgetChatListActions.Model::class.java
-        before(WidgetChatListActions::class.java.getDeclaredMethod("configureUI", model)) { param ->
+        val configure = WidgetChatListActions::class.java.getDeclaredMethod("configureUI", model)
+        // Discord only needs the decrypted message
+        var original: Message? = null
+        before(configure) { param ->
             val actions = param.args[0] as WidgetChatListActions.Model
+            original = actions.message
             val message = decrypt(actions.message)
             if (message !== actions.message) param.args[0] = actions.with("message", message).with("messageContent", message.content)
         }
+        patcher.patch(configure, Hook { param ->
+            val message = original ?: return@Hook
+            original = null
+            try {
+                addDetails(param.thisObject as WidgetChatListActions, message)
+            } catch (e: Throwable) {
+                logger.error("The details of a message can't be shown", e)
+            }
+        })
+    }
+
+    private fun addDetails(sheet: WidgetChatListActions, message: Message) {
+        val list = (sheet.view as ViewGroup? ?: return).getChildAt(0) as ViewGroup
+        list.findViewWithTag<View>(DETAILS)?.let { list.removeView(it) }
+        if (!chats.hasDetails(message)) return
+        val item = TextView(list.context, null, 0, R.i.UiKit_Settings_Item_Icon)
+        val icon = ShieldIcon(ColorCompat.getThemedColor(list.context, R.b.colorInteractiveNormal))
+        item.tag = DETAILS
+        item.text = DETAILS
+        icon.setBounds(0, 0, dp(ICON_SIZE), dp(ICON_SIZE))
+        item.setCompoundDrawablesRelative(icon, null, null, null)
+        item.setOnClickListener {
+            sheet.dismiss()
+            openDetails(message)
+        }
+        list.addView(item)
     }
 
     private fun showFiles() {
