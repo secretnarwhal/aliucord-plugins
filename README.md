@@ -1,5 +1,36 @@
 # Aliucord plugins
 
+## SecureChats
+
+End-to-end encrypted DMs and group DMs without a shared password. Compatible with the secure chats of the
+EncryptDMs plugin in [PrivateCord](https://github.com/secretnarwhal/PrivateCord). Needs Android 6 or newer.
+
+### Setup
+
+1. Copy `SecureChats.zip` to `Aliucord/plugins/` on the phone, then fully close and reopen Aliucord. If EncryptDMs is
+   installed too, update it to 1.1.0 or newer at the same time.
+2. Open the DM, run `/secure` and press "Start secure chat". It continues by itself once the other person is online.
+3. Compare the code with the other person in a call or in person, then press "The codes are the same".
+
+Text and files are now encrypted. If nothing can be encrypted, nothing is sent and a message says why.
+
+- If the key of the other person changes, sending stops until you accept the new key with `/secure`.
+- For a group, start a secure chat with at least one member first, then run `/secure` in the group.
+- "Turn encryption off here" in `/secure` makes a chat normal again.
+- Linking with a computer, backups and the text that others see are in the settings of the plugin.
+
+Keys are stored encrypted with the Android Keystore. They are gone if Discord is uninstalled, so save a backup.
+
+### Limitations
+
+- Names, times, reactions and stickers aren't encrypted.
+- Links in encrypted messages have no preview.
+- Notifications show the encrypted text, and have no reply button for secure chats.
+- Encrypted messages can't be found with the search.
+- Plugins that send messages with requests of their own can send unencrypted messages.
+
+With EncryptDMs, SecureChats decides first: a password is only used in chats that aren't secure.
+
 ## EncryptDMs
 
 Encrypts messages with a shared key. Compatible with the EncryptDMs plugin in
@@ -33,8 +64,11 @@ Use a long, random key and don't send it over Discord. The key derivation uses a
 Needs JDK 21 and the Android SDK.
 
 ```shell
-./gradlew :plugins:EncryptDMs:testDebugUnitTest
-./gradlew :plugins:EncryptDMs:make
+./gradlew testDebugUnitTest
+./gradlew :plugins:SecureChats:make :plugins:EncryptDMs:make
 ```
 
-The plugin is written to `plugins/EncryptDMs/build/outputs/EncryptDMs.zip`.
+The plugins are written to `plugins/<name>/build/outputs/<name>.zip`.
+
+SecureChats includes a part of [Bouncy Castle](https://www.bouncycastle.org/), which has the
+[Bouncy Castle Licence](https://www.bouncycastle.org/licence.html).
