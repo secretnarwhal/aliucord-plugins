@@ -803,9 +803,6 @@ sealed class SendKey {
     /** Nothing can be sent */
     object Blocked : SendKey()
 
-    /** Nobody else was let into the group yet */
-    object NoMembers : SendKey()
-
     /** Somebody has to let the user into the group */
     object NotLetIn : SendKey()
 

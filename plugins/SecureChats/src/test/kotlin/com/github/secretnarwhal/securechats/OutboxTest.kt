@@ -182,7 +182,7 @@ class OutboxTest {
         }
 
         discord.startGroup(alice)
-        check(NO_MEMBERS, alice)
+        assertNotNull(discord.await(createOutbox(alice).prepare(Draft(GROUP, "text"))).key)
         check(NOT_LET_IN, bob)
         discord.letIn(alice, BOB)
         discord.pass()

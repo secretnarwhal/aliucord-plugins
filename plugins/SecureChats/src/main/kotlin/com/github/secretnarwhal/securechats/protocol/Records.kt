@@ -189,7 +189,10 @@ class GroupView(
     /** Who can read the chat that the user follows, whatever else they asked for */
     val memberIds: List<Long>,
     val members: List<Member>,
-)
+) {
+    /** The user is alone in their chat, and others are in another one. Both would only write to themselves */
+    val isSplit get() = state == GroupState.IN && memberIds.size == 1 && others.isNotEmpty()
+}
 
 /** How many people wait for the user's answer in a chat, and whether there is a warning */
-class Attention(val count: Int, val hasWarning: Boolean)
+class Attention(val count: Int, val hasWarning: Boolean, val isSplit: Boolean = false)

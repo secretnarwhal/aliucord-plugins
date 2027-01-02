@@ -1259,7 +1259,7 @@ class Engine(
                 val isIn = if (getList(group) != null) isReader(group, userId) else group.linked != null
                 return@then promises.resolved(if (isIn) SendKey.NoCopy else SendKey.NotLetIn)
             }
-            if (allowed.size == 1) return@then promises.resolved(SendKey.NoMembers)
+            // This can be only the user. Whoever is let in later can get the older messages too
             if (isStuck(channelId)) return@then promises.resolved(SendKey.NoCopy)
             val current = group.current
             val isDue = now() - group.since >= ROTATE_AFTER_MS || group.messages >= ROTATE_AFTER_MESSAGES
@@ -1575,7 +1575,8 @@ class Engine(
         }
         val hasWarning = getGroupState(channelId) == GroupState.CHOOSE ||
             group.isSecure && userIds.any { getExchange(channelId, it)?.dm?.offer != null }
-        return Attention(if (isActive(group, userId)) waiting else 0, hasWarning)
+        val canAnswer = isActive(group, userId)
+        return Attention(if (canAnswer) waiting else 0, hasWarning, canAnswer && getGroupView(channelId).isSplit)
     }
 
     /** Finds what came in chats that this device doesn't know yet, for example a group that was encrypted while Discord was closed */

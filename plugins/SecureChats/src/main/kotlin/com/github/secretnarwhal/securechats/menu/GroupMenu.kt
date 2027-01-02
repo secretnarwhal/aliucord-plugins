@@ -94,6 +94,7 @@ class GroupMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> U
         if (!view.hasChat) showOthers(engine, view)
         if (view.state != GroupState.NONE) showOffWarning()
 
+        if (view.isSplit) showOtherSection(engine, view)
         val (waiting, others) = view.members.partition { needsAnswer(it, view.state) }
         if (waiting.isNotEmpty()) {
             section("Waiting for your answer")
@@ -103,10 +104,7 @@ class GroupMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> U
         person(getMyId(), "${getUserName(getMyId())} (you)", describeMyself(view.state))
         for (member in sortMembers(others)) showMember(view, member)
 
-        if (view.hasChat && view.others.isNotEmpty()) {
-            section("Other secure chats in this group")
-            showOthers(engine, view)
-        }
+        if (view.hasChat && view.others.isNotEmpty() && !view.isSplit) showOtherSection(engine, view)
         when (view.state) {
             GroupState.NONE -> if (chats.isDamaged(channelId)) showTurnOff()
             GroupState.IN, GroupState.CHOOSE -> {
@@ -115,6 +113,11 @@ class GroupMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> U
             }
             else -> if (!chats.isOff(channelId)) showNoAnswer(engine, view)
         }
+    }
+
+    private fun Views.showOtherSection(engine: Engine, view: GroupView) {
+        section("Other secure chats in this group")
+        showOthers(engine, view)
     }
 
     private fun describeMyself(state: GroupState) = when (state) {

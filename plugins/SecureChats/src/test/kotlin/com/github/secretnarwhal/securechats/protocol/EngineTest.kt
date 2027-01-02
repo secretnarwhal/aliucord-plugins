@@ -150,7 +150,8 @@ class EngineTest {
         val (alice, bob, carol, dave) = people
         assertEquals(PLAIN_RESULT, discord.getProblem(alice, GROUP))
         discord.startGroup(alice)
-        assertEquals("no-members", discord.getProblem(alice, GROUP))
+        val alone = discord.say(alice, GROUP, "hi")
+        assertEquals("hi", discord.see(alice, GROUP, alone))
         assertEquals("not-let-in", discord.getProblem(bob, GROUP))
         assertEquals(listOf(MemberState.ASKS, MemberState.ASKS, MemberState.ASKS), alice.view.members.map { it.state })
         assertEquals(3, alice.engine.getAttention(GROUP).count)
@@ -159,6 +160,7 @@ class EngineTest {
         discord.letIn(alice, CAROL)
         val hello = discord.say(alice, GROUP, "hello")
         assertEquals(listOf("hello", "hello", "MISSING"), listOf(bob, carol, dave).map { discord.see(it, GROUP, hello) })
+        assertEquals(listOf("MISSING", "MISSING", "MISSING"), listOf(bob, carol, dave).map { discord.see(it, GROUP, alone) })
         assertEquals("answer", discord.see(carol, GROUP, discord.say(bob, GROUP, "answer")))
 
         discord.setMembers(listOf(ALICE, BOB, DAVE))
@@ -168,6 +170,49 @@ class EngineTest {
         assertEquals(emptyList<Throwable>(), people.flatMap { it.errors })
         // Nothing of this is in the 1:1 chats
         assertTrue(discord.channels.all { (id, channel) -> id == GROUP || channel.log.isEmpty() })
+    }
+
+    @Test
+    fun `messages from before anybody was let in can be shared with those who are let in later`() {
+        val alice = discord.addDevice(ALICE)
+        discord.startGroup(alice)
+        val first = discord.say(alice, GROUP, "first")
+        discord.pass(ROTATE_AFTER_MS + 1)
+        val second = discord.say(alice, GROUP, "second")
+        val bob = discord.addDevice(BOB)
+        val carol = discord.addDevice(CAROL)
+        for (device in listOf(bob, carol)) device.engine.onConnected()
+        discord.pass(120_000)
+        discord.letIn(alice, BOB, true)
+        discord.letIn(alice, CAROL)
+        discord.pass(60_000)
+        for ((message, text) in listOf(first to "first", second to "second")) {
+            assertEquals(listOf(text, text, "MISSING"), listOf(alice, bob, carol).map { discord.see(it, GROUP, message) })
+        }
+    }
+
+    @Test
+    fun `two people who are alone in their own chats see that, and can join each other`() {
+        val alice = discord.addDevice(ALICE)
+        val bob = discord.addDevice(BOB)
+        discord.startGroup(alice)
+        assertFalse(alice.engine.getAttention(GROUP).isSplit)
+        await(discord, bob)
+        for (device in listOf(alice, bob)) {
+            assertTrue(device.view.isSplit)
+            assertTrue(device.engine.getAttention(GROUP).isSplit)
+        }
+        discord.askToJoin(bob, bob.view.others.single().id)
+        discord.pass(60_000)
+        discord.letIn(alice, BOB, true)
+        discord.pass(60_000)
+        for (device in listOf(alice, bob)) assertFalse(device.engine.getAttention(GROUP).isSplit)
+        assertEquals("together", discord.see(bob, GROUP, discord.say(alice, GROUP, "together")))
+    }
+
+    private fun await(discord: FakeDiscord, device: KotlinDevice) {
+        discord.await(device.engine.start(GROUP), 90_000)
+        discord.pass(60_000)
     }
 
     @Test
@@ -478,7 +523,7 @@ class EngineTest {
     }
 }
 
-private val NO_GROUP_KEY = listOf("no-members", "not-let-in", "no-copy")
+private val NO_GROUP_KEY = listOf("not-let-in", "no-copy")
 
 /** People write, go offline, restart and delete messages in DMs and a group. In the end everybody can read what the others write */
 class RandomChats(seed: Int, addDevice: (FakeDiscord, Long, String) -> Device = { discord, userId, name -> discord.addDevice(userId, name) }) {

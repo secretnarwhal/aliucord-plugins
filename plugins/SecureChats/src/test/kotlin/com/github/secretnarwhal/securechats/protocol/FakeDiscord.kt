@@ -335,7 +335,6 @@ class KotlinDevice(val discord: FakeDiscord, override val userId: Long, name: St
                     }
                     SendKey.None -> Sent(null, PLAIN_RESULT)
                     SendKey.Blocked -> Sent(null, "blocked")
-                    SendKey.NoMembers -> Sent(null, "no-members")
                     SendKey.NotLetIn -> Sent(null, "not-let-in")
                     SendKey.NoCopy -> Sent(null, "no-copy")
                 }

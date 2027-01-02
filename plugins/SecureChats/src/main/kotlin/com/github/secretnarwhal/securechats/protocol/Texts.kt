@@ -152,7 +152,16 @@ fun describeGroup(view: GroupView): GroupStatus {
             Tone.MUTED,
             GroupAction.START,
         )
-        GroupState.IN -> GroupStatus("Encrypted", describeReaders(view), Tone.GOOD)
+        GroupState.IN -> if (view.isSplit) {
+            GroupStatus(
+                "You're alone in your secure chat",
+                "There is another one in this group, and you can't read each other. Ask to join that one, or agree that they ask " +
+                    "to join yours.",
+                Tone.QUESTION,
+            )
+        } else {
+            GroupStatus("Encrypted", describeReaders(view), Tone.GOOD)
+        }
         GroupState.NO_COPY -> GroupStatus(
             "You're in",
             "New messages can be read once somebody else in this chat is online. This happens by itself." +
@@ -201,12 +210,15 @@ fun describeGroup(view: GroupView): GroupStatus {
     }
 }
 
+private const val ONLY_YOU = "Only you can read new messages so far."
+private const val CAN_SHARE = "When you let somebody in, you can also share older messages."
+
 private fun describeReaders(view: GroupView): String {
     val readers = view.members.count { isIn(it) } + 1
     return when {
         readers > 1 -> "$readers of ${view.members.size + 1} people can read new messages."
-        view.members.any { needsAnswer(it, view.state) } -> "Only you can read new messages so far. You decide who can join."
-        else -> "Only you can read new messages so far. Others can ask to join once they have SecureChats."
+        view.members.any { needsAnswer(it, view.state) } -> "$ONLY_YOU You decide who can join. $CAN_SHARE"
+        else -> "$ONLY_YOU Others ask to join by themselves once they have SecureChats. $CAN_SHARE"
     }
 }
 
@@ -254,7 +266,11 @@ fun describeAttention(attention: Attention): String? {
         1 -> "1 person wants to join"
         else -> "${attention.count} people want to join"
     }
-    return listOfNotNull(if (attention.hasWarning) "Security warning" else null, people).joinToString(", ").ifEmpty { null }
+    return listOfNotNull(
+        if (attention.hasWarning) "Security warning" else null,
+        if (attention.isSplit) "Somebody has another secure chat in this group" else null,
+        people,
+    ).joinToString(", ").ifEmpty { null }
 }
 
 fun getHistoryQuestion(name: String) = "$name can read everything that is written from now on. What about older messages?"

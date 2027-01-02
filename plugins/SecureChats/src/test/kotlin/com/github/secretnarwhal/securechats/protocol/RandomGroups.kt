@@ -70,7 +70,7 @@ class Settling(
         truth.removeOut(device)
         discord.pass(5000)
         // They can't remove anybody without the newest key. Until then they see who is on the list, and write nothing that matters
-        val problem = say(device, truth.hasOut(device)).second
+        say(device, truth.hasOut(device))
         discord.pass(70_000)
         val view = device.getGroupInfo().view
         val isIn = view.state == GroupState.IN
@@ -86,7 +86,7 @@ class Settling(
         discord.pass(5000)
         val members = device.getGroupInfo().view.members.filter { it.id in ids && !truth.isFakeWish(it.wish) }
         val member = members.find { isAsking(it.state) }
-            ?: if (problem == "no-members") members.find { it.canLetIn && it.state == MemberState.PLUGIN } else null
+            ?: if (view.memberIds.size == 1) members.find { it.canLetIn && it.state == MemberState.PLUGIN } else null
         if (member != null && isIn) device.letIn(member.id, false)
         // Somebody says that they aren't in, but it looks like they are. Or they are in, but still not connected, so nobody can read the other
         val states = device.getGroupInfo().states
