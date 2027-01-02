@@ -22,7 +22,7 @@ object EncryptDMsLink : Passwords {
         try {
             return method.invoke(plugin, draft.channelId, draft.editedId, draft.text, draft.hasFiles) as String
         } catch (e: InvocationTargetException) {
-            throw RefusedException("Not sent: ${e.targetException.message}", e.targetException)
+            throw RefusedException("Not sent: ${e.targetException.message}", e.targetException, draft.hasFiles)
         }
     }
 

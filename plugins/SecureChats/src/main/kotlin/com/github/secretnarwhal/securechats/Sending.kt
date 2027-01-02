@@ -17,12 +17,14 @@ import com.discord.models.user.User
 import com.discord.restapi.PayloadJSON
 import com.discord.restapi.RestAPIParams
 import com.discord.stores.Dispatcher
+import com.discord.stores.StoreChat
 import com.discord.stores.StoreMessages
 import com.discord.stores.StoreStream
 import com.discord.utilities.captcha.CaptchaHelper
 import com.discord.utilities.messagesend.MessageResult
 import com.discord.utilities.rest.RestAPI
 import com.discord.widgets.chat.MessageManager
+import com.discord.widgets.chat.input.MessageDraftsRepo
 import com.github.secretnarwhal.securechats.protocol.Promise
 import com.github.secretnarwhal.securechats.protocol.parse
 import com.lytefast.flexinput.model.Attachment
@@ -35,6 +37,7 @@ import java.lang.reflect.Method
 import java.util.Collections
 
 private const val FAILED = "Not sent: this couldn't be encrypted"
+private const val ATTACH_AGAIN = ". Attach the files again"
 private const val STICKERS = "Stickers can't be encrypted. Discord can see them."
 private val LONG = Long::class.javaPrimitiveType!!
 
@@ -86,9 +89,9 @@ class Sending(
         }
     }
 
-    private fun report(error: Throwable) {
+    private fun report(error: Throwable, hint: String = "") {
         if (error !is RefusedException || error.cause != null) logger.error(FAILED, error)
-        Utils.showToast((error as? RefusedException)?.message ?: FAILED, true)
+        Utils.showToast(((error as? RefusedException)?.message ?: FAILED) + hint, true)
     }
 
     // The last checks before something leaves the phone
@@ -176,13 +179,12 @@ class Sending(
                         val sent = XposedBridge.invokeOriginalMethod(method, store, args) as Observable<MessageResult>
                         sent.subscribe(RxUtils.createActionSubscriber({ emitter.onNext(it) }, { emitter.onError(it) }, { emitter.onCompleted() }))
                     } catch (e: Throwable) {
-                        report(e)
+                        refuseMessage(args, content, attachments.isNotEmpty(), e)
                         emitter.onError(e)
                     }
                 }
             }, { error ->
-                refuse(channelId, error)
-                giveBack(channelId, content)
+                refuseMessage(args, content, attachments.isNotEmpty(), error)
                 emitter.onError(error)
             })
         }, Emitter.BackpressureMode.k)
@@ -232,18 +234,62 @@ class Sending(
         }
     }
 
-    private fun refuse(channelId: Long, error: Throwable) {
-        report(error)
+    /** The text box is empty already when this happens. Discord doesn't keep the files */
+    private fun refuseMessage(args: Array<Any?>, content: String, hasFiles: Boolean, error: Throwable) {
+        val channelId = args[0] as Long
+        // A failed message that is sent again stays in the chat
+        val isNew = args[13] == null
+        val mustAttach = isNew && hasFiles && (error as? RefusedException)?.isAboutFiles != true
+        refuse(channelId, error, if (mustAttach) ATTACH_AGAIN else "")
+        if (!isNew) return
+        giveBack(channelId, content)
+        giveBackReply(channelId, args[6] as MessageReference?, args[7] as MessageAllowedMentions?)
+    }
+
+    private fun refuse(channelId: Long, error: Throwable, hint: String = "") {
+        report(error, hint)
         if (needsMenu(error.message)) openChat(channelId)
     }
 
     private fun needsMenu(problem: String?) = problem == BLOCKED || problem == NOT_LET_IN || problem == MUST_ASK
 
-    /** The text box is empty already when this happens */
+    private fun onMainThread(task: () -> Unit) {
+        Utils.mainThread.post {
+            try {
+                task()
+            } catch (e: Throwable) {
+                logger.error("What wasn't sent couldn't be given back", e)
+            }
+        }
+    }
+
     private fun giveBack(channelId: Long, content: String) {
         if (content.isEmpty() || parse(content) != null) return
-        Utils.mainThread.post {
-            if (StoreStream.getChannelsSelected().id == channelId) StoreStream.getChat().replaceChatText(content)
+        onMainThread {
+            // Discord shows the draft when the chat is opened again
+            val drafts = MessageDraftsRepo.Provider.INSTANCE.get()
+            val newer = drafts.getTextChannelInput(channelId)?.toString()?.trim().orEmpty()
+            val text = if (newer.isEmpty()) content else "$content\n$newer"
+            drafts.setTextChannelInput(channelId, text)
+            if (StoreStream.getChannelsSelected().id == channelId) StoreStream.getChat().replaceChatText(text)
+        }
+    }
+
+    private fun giveBackReply(channelId: Long, reference: MessageReference?, mentions: MessageAllowedMentions?) = onMainThread {
+        val replies = (StoreStream.`access$getCollector$cp`().value as StoreStream).`getPendingReplies$app_productionGoogleRelease`()
+        val channel = findChannel(channelId)
+        val message = reference?.c()?.let { StoreStream.getMessages().getMessage(channelId, it) }
+        if (channel != null && message != null && replies.getPendingReply(channelId) == null) {
+            val canMention = isGroup(channel) && message.author?.id != getMyId()
+            replies.onCreatePendingReply(channel, message, mentions?.b() != false, canMention)
+        }
+    }
+
+    /** Opens the edit again, because Discord closed it already */
+    private fun giveBackEdit(channelId: Long, messageId: Long, content: String) = onMainThread {
+        val message = StoreStream.getMessages().getMessage(channelId, messageId)
+        if (message != null && StoreStream.getChannelsSelected().id == channelId) {
+            StoreStream.getChat().setEditingMessage(StoreChat.EditingMessage(message, content))
         }
     }
 
@@ -264,7 +310,8 @@ class Sending(
     private fun edit(method: Method, store: Any, args: Array<Any?>, channelId: Long) {
         val messageId = args[0] as Long
         val original = StoreStream.getMessages().getMessage(channelId, messageId)?.content.orEmpty()
-        val draft = Draft(channelId, args[2] as String, editedId = messageId, wasEncrypted = isSecureText(original))
+        val content = args[2] as String
+        val draft = Draft(channelId, content, editedId = messageId, wasEncrypted = isSecureText(original))
         chats.prepare(draft).whenDone({ outgoing ->
             args[2] = outgoing.text
             Utils.mainThread.post {
@@ -274,7 +321,10 @@ class Sending(
                     report(e)
                 }
             }
-        }, { refuse(channelId, it) })
+        }, { error ->
+            refuse(channelId, error)
+            giveBackEdit(channelId, messageId, content)
+        })
     }
 
     // Keeps the message in the text box if it is clear already that it can't be sent

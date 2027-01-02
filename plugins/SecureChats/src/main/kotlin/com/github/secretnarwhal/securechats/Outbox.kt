@@ -23,8 +23,8 @@ const val NOT_LET_IN = "Not sent: somebody in this group has to let you in first
 const val MUST_ASK = "Not sent: this phone can't read this chat. Ask to be let in"
 const val NO_COPY = "Not sent: your phone doesn't have the newest key yet. It is asking the others, so try again in a minute"
 
-/** The message is the one for the user */
-class RefusedException(message: String, cause: Throwable? = null) : Exception(message, cause)
+/** The message is the one for the user. [isAboutFiles] is whether it says already what to do with them */
+class RefusedException(message: String, cause: Throwable? = null, val isAboutFiles: Boolean = false) : Exception(message, cause)
 
 /** [editedId] is 0 for new messages. [wasEncrypted] is whether it is an edit of a message of a secure chat */
 class Draft(val channelId: Long, val text: String, val hasFiles: Boolean = false, val editedId: Long = 0, val wasEncrypted: Boolean = false)

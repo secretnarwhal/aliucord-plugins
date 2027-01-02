@@ -132,7 +132,7 @@ class Files(
         if (attachment.uri.scheme == "file" && path != null && File(path).parentFile == sealedFiles) {
             // Discord sends failed messages again as they are
             val header = readFileHeader(File(path).inputStream().use { it.readUpToHeader() })
-            if (header?.keyId != key.keyId) throw RefusedException(OLD_FILE)
+            if (header?.keyId != key.keyId) throw RefusedException(OLD_FILE, isAboutFiles = true)
             return attachment
         }
 
