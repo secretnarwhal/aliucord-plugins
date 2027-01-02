@@ -46,6 +46,37 @@ fun readAccount(bytes: ByteArray, userId: Long): Account {
     }
 }
 
+/** If this changes, then what was sent before the update isn't checked anymore */
+private const val DELIVERY_VERSION = 1
+
+fun writeDelivery(state: DeliveryState) = Writer().apply {
+    int(DELIVERY_VERSION)
+    list(state.pending) { entry ->
+        long(entry.channelId)
+        text(entry.text)
+        text(entry.content)
+        text(entry.method)
+        long(entry.sentAt)
+        long(entry.after)
+        optional(entry.messageId) { long(it) }
+        optional(entry.nonce) { text(it) }
+        boolean(entry.hasFailed)
+        boolean(entry.isCancelled)
+        boolean(entry.isBroken)
+        optional(entry.withPing) { boolean(it) }
+    }
+    map(state.methods, { text(it) }) { method ->
+        int(method.worked)
+        optional(method.failed) { int(it) }
+    }
+    optional(state.lastPhrase) { text(it) }
+}.toByteArray()
+
+fun readDelivery(bytes: ByteArray): DeliveryState = with(StorageReader(bytes, 0)) {
+    if (int() != DELIVERY_VERSION) throw ProtocolException("Saved by another version")
+    DeliveryState(list { undelivered() }, map({ text() }, { MethodState(int(), optional { int() }) }), optional { text() }).also { end() }
+}
+
 internal class Writer {
     private val out = ByteArrayOutputStream()
 
@@ -409,6 +440,21 @@ private class StorageReader(bytes: ByteArray, private val userId: Long) {
         isRestored = boolean(),
         resend = list { bytes() },
         resent = map({ text() }, { int() }),
+    )
+
+    fun undelivered() = Undelivered(
+        channelId = long(),
+        text = text(),
+        content = text(),
+        method = text(),
+        sentAt = long(),
+        after = long(),
+        messageId = optional { long() },
+        nonce = optional { text() },
+        hasFailed = boolean(),
+        isCancelled = boolean(),
+        isBroken = boolean(),
+        withPing = optional { boolean() },
     )
 
     private fun reply() = SentReply(

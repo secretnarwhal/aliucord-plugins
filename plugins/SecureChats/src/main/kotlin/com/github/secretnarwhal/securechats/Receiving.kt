@@ -23,6 +23,7 @@ class Receiving(private val chats: Chats, private val patcher: PatcherAPI, priva
         }
         before("handleMessageUpdate", ApiMessage::class.java) { param ->
             val message = param.args[0] as ApiMessage
+            if (isPrivate(message.g())) chats.onSent(message)
             // Without these it is only about something like its previews
             if (message.e() != null && !message.i().isNullOrEmpty() && isPrivate(message.g())) chats.onEdited(message.g(), toRaw(message))
         }
@@ -62,6 +63,7 @@ class Receiving(private val chats: Chats, private val patcher: PatcherAPI, priva
         val channelId = message.g()
         if (!isPrivate(channelId)) return false
         chats.onMessage(channelId, toRaw(message))
+        chats.onSent(message)
         return isHidden(message.i().orEmpty())
     }
 

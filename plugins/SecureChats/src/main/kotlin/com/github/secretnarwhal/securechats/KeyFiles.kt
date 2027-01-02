@@ -4,6 +4,7 @@ import android.content.Context
 import com.aliucord.Logger
 import com.github.secretnarwhal.securechats.protocol.Account
 import com.github.secretnarwhal.securechats.protocol.ChatRecord
+import com.github.secretnarwhal.securechats.protocol.DeliveryState
 import com.github.secretnarwhal.securechats.protocol.NONCE_BYTES
 import com.github.secretnarwhal.securechats.protocol.ProtocolException
 import com.github.secretnarwhal.securechats.protocol.Reader
@@ -14,6 +15,7 @@ import com.github.secretnarwhal.securechats.protocol.id
 import com.github.secretnarwhal.securechats.protocol.isEqual
 import com.github.secretnarwhal.securechats.protocol.readAccount
 import com.github.secretnarwhal.securechats.protocol.readChat
+import com.github.secretnarwhal.securechats.protocol.readDelivery
 import com.github.secretnarwhal.securechats.protocol.recover
 import com.github.secretnarwhal.securechats.protocol.uint
 import com.github.secretnarwhal.securechats.protocol.writeAccount
@@ -31,6 +33,7 @@ private const val ACCOUNT = "account"
 /** Has a file of its own, so that it is only written when it changes. What can't be read stays as it is until then */
 private const val LINK_KEY = "link"
 private const val OFF = "off"
+private const val DELIVERY = "delivery"
 
 /**
  * Files of chats that couldn't be read when the chat was saved again. They are tried again each time, because maybe the Keystore
@@ -48,6 +51,7 @@ class SavedKeys(
     val damaged: Set<Long>,
     /** The devices were linked, but the key for that can't be read */
     val isLinkLost: Boolean,
+    val delivery: DeliveryState,
 )
 
 /** The keys of an account, in files that only Discord can read and that aren't part of Android's backups */
@@ -106,6 +110,7 @@ class KeyFiles(
             tryRead(OFF, OFF, ::readIds).orEmpty(),
             damaged,
             LINK_KEY in names && linkKey == null,
+            tryRead(DELIVERY, DELIVERY, ::readDelivery) ?: DeliveryState(),
         )
     }
 
@@ -149,6 +154,9 @@ class KeyFiles(
 
     fun saveOff(channelIds: Set<Long>) = write(OFF, concat(uint(channelIds.size.toLong(), 4), concat(channelIds.map { id(it) })))
 
+    /** [state] is what writeDelivery returned. Doesn't wait for other files, because this runs on another thread */
+    fun saveDelivery(state: ByteArray) = write(DELIVERY, state)
+
     private fun readIds(bytes: ByteArray): Set<Long> {
         val reader = Reader(bytes)
         return reader.list(reader.int(4)) { reader.id() }.toSet().also { reader.end() }
@@ -166,7 +174,7 @@ class KeyFiles(
 
     private fun write(name: String, bytes: ByteArray) {
         val sealed = cipher().run {
-            init(Cipher.ENCRYPT_MODE, keystore.getKey() ?: keystore.createKey())
+            init(Cipher.ENCRYPT_MODE, getOrCreateKey())
             updateAAD(getLabel(name))
             concat(iv, doFinal(bytes))
         }
@@ -178,6 +186,9 @@ class KeyFiles(
         }
         if (!file.renameTo(File(directory, name))) throw IOException("The file couldn't be saved")
     }
+
+    /** Only one of several threads may create it */
+    private fun getOrCreateKey() = synchronized(keystore) { keystore.getKey() ?: keystore.createKey() }
 
     /** So that files can't be swapped */
     private fun getLabel(name: String) = "$userId/$name".toByteArray()

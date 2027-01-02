@@ -19,6 +19,7 @@ import com.github.secretnarwhal.securechats.protocol.forgeKey
 import com.github.secretnarwhal.securechats.protocol.hide
 import com.github.secretnarwhal.securechats.protocol.hideInSelectors
 import com.github.secretnarwhal.securechats.protocol.isHidden
+import com.github.secretnarwhal.securechats.protocol.isSecureText
 import com.github.secretnarwhal.securechats.protocol.letIn
 import com.github.secretnarwhal.securechats.protocol.replace
 import com.github.secretnarwhal.securechats.protocol.startGroup

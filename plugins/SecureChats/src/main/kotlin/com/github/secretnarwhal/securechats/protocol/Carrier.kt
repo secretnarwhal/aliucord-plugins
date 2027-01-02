@@ -1,7 +1,7 @@
 package com.github.secretnarwhal.securechats.protocol
 
 // Hides a message in invisible characters inside of a phrase that the sender chose, so the chat isn't full of base64.
-// Discord can remove invisible characters, so this is only for reading until what arrived is compared here too
+// Discord can remove invisible characters, so Delivery compares what arrived
 
 /** In UTF-16 units. Discord doesn't say how it counts, and this is the strictest way */
 const val MAX_LENGTH = 2000
@@ -41,7 +41,7 @@ private fun toSymbols(bytes: ByteArray, method: Method) = buildString {
 private const val BLANK = "\u2800"
 
 /** Whether there is no place inside of the phrase, like in a single emoji. The message is behind it then */
-private fun isSingle(phrase: String) = ' ' !in phrase
+fun isSingle(phrase: String) = ' ' !in phrase
 
 /** Returns null if it doesn't fit. The [text] has to be base64 */
 fun hide(text: String, phrase: String, method: Method): String? {

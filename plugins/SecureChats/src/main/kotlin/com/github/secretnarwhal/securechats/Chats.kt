@@ -7,7 +7,10 @@ import com.aliucord.Utils
 import com.aliucord.api.SettingsAPI
 import com.discord.models.message.Message
 import com.github.secretnarwhal.securechats.protocol.Attention
+import com.github.secretnarwhal.securechats.protocol.DEFAULT_PHRASE
 import com.github.secretnarwhal.securechats.protocol.Decrypted
+import com.github.secretnarwhal.securechats.protocol.Delivery
+import com.github.secretnarwhal.securechats.protocol.DeliveryState
 import com.github.secretnarwhal.securechats.protocol.Details
 import com.github.secretnarwhal.securechats.protocol.DetailsFile
 import com.github.secretnarwhal.securechats.protocol.DetailsInput
@@ -17,6 +20,7 @@ import com.github.secretnarwhal.securechats.protocol.Event
 import com.github.secretnarwhal.securechats.protocol.GroupState
 import com.github.secretnarwhal.securechats.protocol.PASSWORD_ONLY
 import com.github.secretnarwhal.securechats.protocol.PLAIN
+import com.github.secretnarwhal.securechats.protocol.PhraseSettings
 import com.github.secretnarwhal.securechats.protocol.Promise
 import com.github.secretnarwhal.securechats.protocol.Promises
 import com.github.secretnarwhal.securechats.protocol.RawMessage
@@ -26,6 +30,7 @@ import com.github.secretnarwhal.securechats.protocol.describeDetails
 import com.github.secretnarwhal.securechats.protocol.getLabel
 import com.github.secretnarwhal.securechats.protocol.getProblem
 import com.github.secretnarwhal.securechats.protocol.needsAnswer
+import com.github.secretnarwhal.securechats.protocol.isSecureText
 import com.github.secretnarwhal.securechats.protocol.parse
 import java.util.Collections
 import java.util.concurrent.CopyOnWriteArraySet
@@ -33,8 +38,12 @@ import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
+import com.discord.api.message.Message as ApiMessage
 
 private const val PREVIEW_EVERY_SITE = "previewEverySite"
+private const val USE_PHRASES = "usePhrases"
+private const val PHRASES = "phrases"
+private const val SHUFFLE_PHRASES = "shufflePhrases"
 private const val MIN_ANDROID = Build.VERSION_CODES.M
 private const val USER_MESSAGE = 0
 private const val REPLY = 19
@@ -43,7 +52,7 @@ private const val REPLY = 19
 private const val LOGIN_CHECKS = 10
 private const val LOGIN_DELAY_MS = 500L
 /** What EncryptDMs writes */
-private val PASSWORD_MESSAGE = Pattern.compile("[\\w+/=-]{38,}")
+private val PASSWORD_MESSAGE = Pattern.compile("[A-Za-z0-9_+/=-]{38,}")
 private const val MAX_APPROVED = 100
 
 /** The user waits for this, so it is shorter than what Discord's requests can take */
@@ -69,11 +78,23 @@ class Chats(
         val files: KeyFiles,
         private val damaged: Set<Long>,
         val isLinkLost: Boolean,
+        deliveryState: DeliveryState,
     ) {
+        val delivery = Delivery(
+            promises,
+            DiscordDelivery(platform, files, engine, ::phrases, ::notifyListeners),
+            engine.userId,
+            deliveryState,
+        )
         val outbox = Outbox(engine, executor, passwords, platform::isOff, ::isDamaged, { !isBroken })
 
         /** Until there are new keys */
         fun isDamaged(channelId: Long) = channelId in damaged && !engine.isSecure(channelId)
+
+        fun stop() {
+            engine.stop()
+            delivery.stop()
+        }
 
         fun getSecure() = engine.getSecureChannels() + damaged.filter { isDamaged(it) }
     }
@@ -123,6 +144,20 @@ class Chats(
             notifyListeners()
         }
 
+    /** What people without the plugin see instead of a message */
+    var phrases: PhraseSettings
+        get() = PhraseSettings(
+            settings.getBool(USE_PHRASES, true),
+            settings.getString(PHRASES, DEFAULT_PHRASE).split('\n'),
+            settings.getBool(SHUFFLE_PHRASES, false),
+        )
+        set(value) {
+            settings.setBool(USE_PHRASES, value.isOn)
+            settings.setString(PHRASES, value.phrases.joinToString("\n"))
+            settings.setBool(SHUFFLE_PHRASES, value.isShuffled)
+            notifyListeners()
+        }
+
     fun addListener(listener: () -> Unit) {
         listeners.add(listener)
     }
@@ -168,13 +203,13 @@ class Chats(
         val platform = DiscordPlatform(executor, files, saved.off, ::onEvent) { logger.error("A secure chat failed", it) }
         val engine = Engine(platform, userId, saved.account, saved.chats)
         engine.subscribe(::notifyListeners)
-        return Loaded(engine, platform, files, saved.damaged, saved.isLinkLost)
+        return Loaded(engine, platform, files, saved.damaged, saved.isLinkLost, saved.delivery)
     }
 
     @Synchronized
     private fun finish(promise: Promise<Loaded>, result: Loaded): Boolean {
         if (loading !== promise) {
-            result.engine.stop()
+            result.stop()
             return false
         }
         loaded = result
@@ -200,7 +235,7 @@ class Chats(
 
     @Synchronized
     fun unload() {
-        loaded?.engine?.stop()
+        loaded?.stop()
         loaded = null
         loading = null
         loadingId = 0
@@ -210,7 +245,12 @@ class Chats(
     /** Discord's stores only have the account and its chats a moment after it connected. Messages that are sent before wait for it */
     fun onConnected(delayMs: Long) {
         current?.engine?.onReconnected()
-        executor.schedule({ load().whenDone({ it.engine.onConnected() }, { }) }, delayMs, TimeUnit.MILLISECONDS)
+        executor.schedule({ load().whenDone(::onConnected) { } }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
+    private fun onConnected(loaded: Loaded) {
+        loaded.engine.onConnected()
+        loaded.delivery.onConnected()
     }
 
     /** Also works while the keys are still loading. After an error only sending tries it again */
@@ -234,7 +274,10 @@ class Chats(
     /** The phrase that it was hidden in may have arrived without the message, and its sender repaired that */
     fun onEdited(channelId: Long, message: RawMessage) = withLoaded { it.engine.onShown(channelId, listOf(message)) }
 
-    fun onDeleted(channelId: Long, messageId: Long) = withLoaded { it.engine.onDeleted(channelId, messageId) }
+    fun onDeleted(channelId: Long, messageId: Long) = withLoaded {
+        it.engine.onDeleted(channelId, messageId)
+        it.delivery.onDeleted(listOf(messageId))
+    }
 
     fun sync(channelId: Long) = withLoaded { it.engine.sync(channelId).whenDone({ }, { error -> logger.error("A chat couldn't be loaded", error) }) }
 
@@ -356,6 +399,32 @@ class Chats(
         executor.schedule({ result.resolve(run { }) }, ms, TimeUnit.MILLISECONDS)
         return result
     }
+
+    // Hiding messages in phrases
+
+    /**
+     * Resolves with the base64 [text] inside of a phrase, or with the text itself if it can't be hidden. [phrase] is the one that
+     * it had before
+     */
+    fun hide(channelId: Long, text: String, editedId: Long, phrase: String?): Promise<String> =
+        current?.delivery?.hideText(channelId, text, editedId, phrase) ?: promises.resolved(text)
+
+    private fun withDelivery(action: (Delivery) -> Unit) {
+        val delivery = current?.delivery ?: return
+        promises.resolved(delivery).map(action).whenDone({ }, { logger.error("A message couldn't be compared", it) })
+    }
+
+    /** Compares it with what was sent, if it is from the user */
+    fun onSent(message: ApiMessage) = withDelivery { it.onMessage(message.g(), toSent(message)) }
+
+    fun onPosting(channelId: Long, content: String, nonce: String) = withDelivery { it.onPosting(channelId, content, nonce) }
+
+    fun onFailed(channelId: Long, content: String, isCancelled: Boolean) = withDelivery { it.onFailed(channelId, content, isCancelled) }
+
+    /** Whether messages can be hidden in this phrase, as far as this is known */
+    fun isWorking(phrase: String) = current?.delivery?.isWorking(phrase) != false
+
+    fun tryPhrasesAgain() = withDelivery { it.reset() }
 
     /** Whether this may leave the phone */
     fun isSafe(channelId: Long, content: String?) =

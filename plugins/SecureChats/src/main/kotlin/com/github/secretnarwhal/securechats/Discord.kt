@@ -14,6 +14,7 @@ import com.discord.models.message.Message
 import com.discord.stores.StoreMessagesHolder
 import com.discord.stores.StoreStream
 import com.discord.widgets.chat.list.WidgetChatList
+import com.github.secretnarwhal.securechats.protocol.SentMessage
 import com.github.secretnarwhal.securechats.protocol.createRaw
 import de.robv.android.xposed.XC_MethodHook
 import org.json.JSONObject
@@ -70,6 +71,16 @@ fun toRaw(message: ApiMessage) = createRaw(
     message.F(),
     message.t().orEmpty().map { it.id },
     message.j() != null,
+)
+
+/** For comparing it with what was sent */
+fun toSent(message: ApiMessage) = SentMessage(
+    message.o(),
+    message.e()?.id,
+    message.i(),
+    message.v(),
+    message.t().orEmpty().map { it.id },
+    message.y()?.e()?.id,
 )
 
 /** Like copy() of data classes, whose parameters have no names in Discord's classes */

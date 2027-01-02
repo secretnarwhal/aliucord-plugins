@@ -29,6 +29,8 @@ import com.discord.widgets.chat.input.WidgetChatInput
 import com.discord.widgets.chat.input.autocomplete.InputAutocomplete
 import com.github.secretnarwhal.securechats.protocol.Parts
 import com.github.secretnarwhal.securechats.protocol.Promise
+import com.github.secretnarwhal.securechats.protocol.getPhrase
+import com.github.secretnarwhal.securechats.protocol.isSecureText
 import com.github.secretnarwhal.securechats.protocol.parse
 import com.lytefast.flexinput.model.Attachment
 import de.robv.android.xposed.XC_MethodHook.MethodHookParam
@@ -66,9 +68,12 @@ class Sending(
         val original: String,
         val isFirst: Boolean,
         val text: String,
+        val isSecure: Boolean,
         val attachments: List<Attachment<*>>,
         val rest: String?,
-    )
+    ) {
+        fun withText(text: String) = Ready(original, isFirst, text, isSecure, attachments, rest)
+    }
 
     private val withStickers = Collections.synchronizedSet(HashSet<Long>())
 
@@ -122,7 +127,12 @@ class Sending(
     private fun guardTexts() {
         val method = RestAPI::class.java.getDeclaredMethod("sendMessage", LONG, RestAPIParams.Message::class.java)
         patcher.last(method) { param ->
-            refuseOnFailure(param, ::failed) { check(param.args[0] as Long, (param.args[1] as RestAPIParams.Message).content) }
+            refuseOnFailure(param, ::failed) {
+                val channelId = param.args[0] as Long
+                val message = param.args[1] as RestAPIParams.Message
+                check(channelId, message.content)
+                noteNonce(channelId, message)
+            }
         }
     }
 
@@ -139,8 +149,16 @@ class Sending(
                         if (!files.isEncryptedUpload((part as MultipartBody.Part).a.toString())) throw RefusedException(FAILED)
                     }
                 }
+                noteNonce(channelId, message)
             }
         }
+    }
+
+    /** Discord's answer has the same one, so it is clear which message that is about */
+    private fun noteNonce(channelId: Long, message: RestAPIParams.Message) {
+        val content = message.content
+        val nonce = message.nonce
+        if (content != null && nonce != null && !isPublic(channelId)) chats.onPosting(channelId, content, nonce)
     }
 
     private fun guardEdits() {
@@ -223,10 +241,15 @@ class Sending(
                     // The files always have the same key as the text
                     val key = outgoing.key
                     val sealed = if (key == null || outgoing.rest != null) attachments else files.encrypt(channelId, attachments, key)
-                    Ready(text, isFirst, outgoing.text, sealed, outgoing.rest)
+                    Ready(text, isFirst, outgoing.text, key != null, sealed, outgoing.rest)
                 }
             }
-            return ready.recover { error ->
+            val hidden = ready.then { prepared ->
+                if (!prepared.isSecure) return@then chats.promises.resolved(prepared)
+                // A failed message keeps its phrase, and each part of a long one gets its own
+                chats.hide(channelId, prepared.text, 0, if (isNew) null else getPhrase(text)).map { prepared.withText(it) }
+            }
+            return hidden.recover { error ->
                 refuse(text, isFirst, error)
                 throw error
             }
@@ -244,6 +267,7 @@ class Sending(
                     (sent as Observable<MessageResult>).subscribe(
                         RxUtils.createActionSubscriber({
                             result = it
+                            noteResult(prepared.text, it)
                             if (isLast) emitter.onNext(it)
                             answer.resolve(it is MessageResult.Success)
                         }, { answer.reject(it) }, {
@@ -253,11 +277,22 @@ class Sending(
                     )
                 } catch (e: Throwable) {
                     hasFailed = true
+                    chats.onFailed(channelId, prepared.text, true)
                     if (isLast) refuse(prepared.original, isFirst, e)
                     answer.reject(e)
                 }
             }
             return answer
+        }
+
+        private fun noteResult(content: String, result: MessageResult) {
+            when (result) {
+                is MessageResult.Success -> chats.onSent(result.message)
+                is MessageResult.UserCancelled, is MessageResult.NoValidContent -> chats.onFailed(channelId, content, true)
+                // Discord's queue tries these again, and the captcha comes first
+                is MessageResult.RateLimited, is MessageResult.NetworkFailure, is MessageResult.CaptchaRequired -> { }
+                else -> chats.onFailed(channelId, content, false)
+            }
         }
 
         /** A reply, stickers and the like belong to the first part, and files to the last one */
@@ -394,8 +429,12 @@ class Sending(
         val original = StoreStream.getMessages().getMessage(channelId, messageId)?.content.orEmpty()
         val content = args[2] as String
         val draft = Draft(channelId, content, editedId = messageId, wasEncrypted = isSecureText(original))
-        chats.prepare(draft).whenDone({ outgoing ->
-            args[2] = outgoing.text
+        val edited = chats.prepare(draft).then { outgoing ->
+            if (outgoing.key == null) return@then chats.promises.resolved(outgoing.text)
+            chats.hide(channelId, outgoing.text, messageId, getPhrase(original))
+        }
+        edited.whenDone({ text ->
+            args[2] = text
             Utils.mainThread.post {
                 try {
                     XposedBridge.invokeOriginalMethod(method, store, args)

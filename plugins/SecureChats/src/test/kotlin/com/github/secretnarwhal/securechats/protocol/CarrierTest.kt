@@ -23,7 +23,7 @@ private val EMOJIS = listOf(
     "<:blob:123456789012345678>",
 )
 
-/** A port of carrier.test.ts, without the rules for phrases */
+/** A port of the first half of carrier.test.ts. The rest is in PhrasesTest */
 class CarrierTest {
     private fun create(length: Int) = toBase64(MAGIC + createRandom("carrier")(length))
 

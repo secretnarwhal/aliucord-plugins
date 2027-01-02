@@ -53,6 +53,12 @@ fun parse(content: String): Parsed? {
     }
 }
 
+/** Whether this is a message of a secure chat, and not of a key exchange */
+fun isSecureText(content: String): Boolean {
+    val type = parse(content)?.type ?: return false
+    return type < 0x10
+}
+
 /**
  * Everything that isn't a text is hidden in the chat, also types that don't exist yet.
  * Except in a phrase, because others would see that text without the plugin and the user wouldn't

@@ -12,6 +12,7 @@ import com.github.secretnarwhal.securechats.menu.SecureChatSheet
 import com.github.secretnarwhal.securechats.previews.LinkPreviews
 import com.github.secretnarwhal.securechats.previews.Player
 import com.github.secretnarwhal.securechats.previews.Web
+import com.github.secretnarwhal.securechats.protocol.isSecureText
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val REFRESH_DELAY_MS = 500L

@@ -12,7 +12,7 @@ import com.github.secretnarwhal.securechats.protocol.ReadResult
 import com.github.secretnarwhal.securechats.protocol.SendKey
 import com.github.secretnarwhal.securechats.protocol.TextPart
 import com.github.secretnarwhal.securechats.protocol.describeGroup
-import com.github.secretnarwhal.securechats.protocol.parse
+import com.github.secretnarwhal.securechats.protocol.isSecureText
 import com.github.secretnarwhal.securechats.protocol.reveal
 import com.github.secretnarwhal.securechats.protocol.splitFirst
 import java.util.concurrent.Executor
@@ -54,12 +54,6 @@ interface Passwords {
 
     /** Returns null if it isn't encrypted with a password that is known here */
     fun decrypt(text: String): String?
-}
-
-/** Whether this is a message of a secure chat, and not of a key exchange */
-fun isSecureText(text: String): Boolean {
-    val type = parse(text)?.type ?: return false
-    return type < 0x10
 }
 
 fun getByteLength(text: String) = text.toByteArray().size
@@ -127,7 +121,7 @@ class Outbox(
             val next = if (draft.canSplit && opened == null) splitFirst(text, MAX_TEXT_BYTES) else TextPart(text)
             if (getByteLength(next.part) > MAX_TEXT_BYTES) throw RefusedException(TOO_LONG)
             val isReady = text.isEmpty() || sealed?.keyId == result.key.keyId
-            // The phrase that it was hidden in stays out, because nobody compares here what Discord makes of it
+            // It is hidden in a phrase right before it is sent
             val encrypted = if (isReady) reveal(draft.text) else engine.encrypt(draft.channelId, next.part, result.key, draft.editedId)
             Outgoing(encrypted, result.key, next.rest)
         }
