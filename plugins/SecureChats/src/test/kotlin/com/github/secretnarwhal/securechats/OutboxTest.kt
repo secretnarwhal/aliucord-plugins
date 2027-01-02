@@ -38,7 +38,7 @@ class OutboxTest {
     private var canEncrypt = true
 
     private fun createOutbox(device: KotlinDevice, hasPassword: Boolean = false) =
-        Outbox(device.engine, discord, FakePasswords(hasPassword), { isOff }, { isDamaged }, { canEncrypt }, { "hi" })
+        Outbox(device.engine, discord, FakePasswords(hasPassword), { isOff }, { isDamaged }, { canEncrypt })
 
     private fun Outbox.prepareNow(text: String, editedId: Long = 0, wasEncrypted: Boolean = false) =
         discord.await(prepare(Draft(dm, text, editedId = editedId, wasEncrypted = wasEncrypted)), 30_000)

@@ -17,7 +17,7 @@ Text and files are now encrypted. If nothing can be encrypted, nothing is sent a
 - If the key of the other person changes, sending stops until you accept the new key with `/secure`.
 - For a group, start a secure chat with at least one member first, then run `/secure` in the group.
 - "Turn encryption off here" in `/secure` makes a chat normal again.
-- Linking with a computer, backups and the text that others see are in the settings of the plugin.
+- Linking with a computer and backups are in the settings of the plugin.
 
 Keys are stored encrypted with the Android Keystore. They are gone if Discord is uninstalled, so save a backup.
 
