@@ -88,8 +88,6 @@ class Views(private val context: Context, private val parent: ViewGroup) {
         add(view, 0)
     }
 
-    fun space() = add(View(context))
-
     fun code(lines: List<String>) {
         val view = title(lines.joinToString("\n"))
         view.typeface = Typeface.MONOSPACE

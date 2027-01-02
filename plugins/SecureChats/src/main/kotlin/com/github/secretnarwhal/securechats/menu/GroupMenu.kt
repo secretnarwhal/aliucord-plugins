@@ -84,7 +84,7 @@ class GroupMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> U
         val status = describeGroup(view)
         title("Secure chat: ${getChatName(channelId)}")
         summary(status.title, status.text, status.tone, view.state == GroupState.NONE)
-        if (chats.isDamaged(channelId)) body(DAMAGED_TEXT)
+        if (chats.isDamaged(channelId) && !chats.isOff(channelId)) body(DAMAGED_TEXT)
         showLostLink()
         when (status.action) {
             GroupAction.START -> action("Encrypt this group") { engine.start(channelId) }
@@ -92,7 +92,7 @@ class GroupMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> U
             null -> {}
         }
         if (!view.hasChat) showOthers(engine, view)
-        if (view.state != GroupState.NONE) showOffWarning()
+        if (view.state != GroupState.NONE || chats.isDamaged(channelId)) showOffWarning()
 
         if (view.isSplit) showOtherSection(engine, view)
         val (waiting, others) = view.members.partition { needsAnswer(it, view.state) }
@@ -100,19 +100,17 @@ class GroupMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> U
             section("Waiting for your answer")
             for (member in waiting) showMember(view, member)
         }
+        // Above the members, so that nobody has to scroll to get out of this
+        when (view.state) {
+            GroupState.NONE -> if (chats.isDamaged(channelId)) showTurnOff()
+            GroupState.IN, GroupState.CHOOSE -> showTurnOff()
+            else -> if (!chats.isOff(channelId)) showNoAnswer(engine, view)
+        }
         section("Members")
         person(getMyId(), "${getUserName(getMyId())} (you)", describeMyself(view.state))
         for (member in sortMembers(others)) showMember(view, member)
 
         if (view.hasChat && view.others.isNotEmpty() && !view.isSplit) showOtherSection(engine, view)
-        when (view.state) {
-            GroupState.NONE -> if (chats.isDamaged(channelId)) showTurnOff()
-            GroupState.IN, GroupState.CHOOSE -> {
-                space()
-                showTurnOff()
-            }
-            else -> if (!chats.isOff(channelId)) showNoAnswer(engine, view)
-        }
     }
 
     private fun Views.showOtherSection(engine: Engine, view: GroupView) {

@@ -19,7 +19,7 @@ class DmMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> Unit
         val isFirstExchange = state.pending?.base == NO_KEY_ID || state.ready?.session?.base == NO_KEY_ID
 
         title("Secure chat: $name")
-        if (engine.isSecure(channelId)) showOffWarning()
+        if (engine.isSecure(channelId) || chats.isDamaged(channelId)) showOffWarning()
         showLostLink()
         when {
             state.offer != null -> showOffer(engine, state, state.offer, name)
@@ -51,7 +51,7 @@ class DmMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> Unit
     private fun Views.showStart(engine: Engine, state: DmState, name: String) {
         body(
             when {
-                chats.isDamaged(channelId) -> DAMAGED_TEXT
+                chats.isDamaged(channelId) && !chats.isOff(channelId) -> DAMAGED_TEXT
                 state.isSecure ->
                     "Somebody writes encrypted here, but this phone doesn't have the key. If your computer does, link them or " +
                         "restore a backup in the plugin's settings. You can also start with a new key."
