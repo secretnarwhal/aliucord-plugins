@@ -1,0 +1,97 @@
+package com.github.secretnarwhal.securechats
+
+import com.github.secretnarwhal.securechats.protocol.Engine
+import com.github.secretnarwhal.securechats.protocol.MAX_TEXT_BYTES
+import com.github.secretnarwhal.securechats.protocol.MessageKey
+import com.github.secretnarwhal.securechats.protocol.Promise
+import com.github.secretnarwhal.securechats.protocol.Promises
+import com.github.secretnarwhal.securechats.protocol.RawMessage
+import com.github.secretnarwhal.securechats.protocol.ReadResult
+import com.github.secretnarwhal.securechats.protocol.SendKey
+import com.github.secretnarwhal.securechats.protocol.hide
+import com.github.secretnarwhal.securechats.protocol.parse
+import java.util.concurrent.Executor
+
+const val UNSUPPORTED = "Not sent: SecureChats doesn't work with this version of Discord. Turn off encryption to send"
+const val BLOCKED = "Not sent: this chat waits for a new key, or for you to decide about one"
+const val NO_KEYS = "Not sent: the keys of this chat couldn't be loaded. Try again in a moment"
+const val TOO_LONG = "Not sent: this is too long to encrypt. Split it into shorter messages"
+private const val NO_MEMBERS =
+    "Not sent: nobody in this group has a secure chat with you. Start one with somebody here, or turn off encryption"
+
+/** The message is the one for the user */
+class RefusedException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+/** [editedId] is 0 for new messages. [wasEncrypted] is whether it is an edit of a message of a secure chat */
+class Draft(val channelId: Long, val text: String, val hasFiles: Boolean = false, val editedId: Long = 0, val wasEncrypted: Boolean = false)
+
+/** [key] is for the files, and null if this isn't a secure chat */
+class Outgoing(val text: String, val key: MessageKey?)
+
+/** The plugin that encrypts with passwords, in chats that aren't secure chats */
+interface Passwords {
+    /** Returns the same text if there is no password. Throws a [RefusedException] if it can't be sent */
+    fun encrypt(draft: Draft): String
+
+    /** Returns null if it isn't encrypted with a password that is known here */
+    fun decrypt(text: String): String?
+}
+
+/** Whether this is a message of a secure chat, and not of a key exchange */
+fun isSecureText(text: String): Boolean {
+    val type = parse(text)?.type ?: return false
+    return type < 0x10
+}
+
+fun getByteLength(text: String) = text.toByteArray().size
+
+/**
+ * The only place that decides how a message is encrypted. That happens once for each message, because a chat can become
+ * secure at any time. If the two plugins asked separately, a message could be encrypted twice or not at all.
+ */
+class Outbox(
+    private val engine: Engine,
+    private val executor: Executor,
+    private val passwords: Passwords,
+    private val isOff: (channelId: Long) -> Boolean,
+    private val canEncrypt: () -> Boolean,
+    private val getCover: () -> String,
+) {
+    /** Rejects with a [RefusedException] if the message has to be encrypted but can't be */
+    fun prepare(draft: Draft): Promise<Outgoing> {
+        // Discord sends failed messages again as they are
+        val sealed = reopen(draft)
+        val wasEncrypted = sealed != null || draft.wasEncrypted
+        if (isOff(draft.channelId) && !wasEncrypted) return Promises(executor).done.map { withPassword(draft) }
+
+        return engine.prepareSend(draft.channelId)
+            .recover { throw RefusedException(NO_KEYS, it) }
+            .map { encrypt(draft, sealed, wasEncrypted, it) }
+    }
+
+    private fun reopen(draft: Draft): ReadResult.Text? {
+        if (!isSecureText(draft.text)) return null
+        val message = RawMessage(draft.editedId, engine.userId, draft.text)
+        return engine.read(draft.channelId, message, System.currentTimeMillis()) as? ReadResult.Text
+    }
+
+    private fun withPassword(draft: Draft): Outgoing {
+        // It looks like one of a secure chat, but can't be read
+        if (isSecureText(draft.text)) throw RefusedException(NO_KEYS)
+        return Outgoing(passwords.encrypt(draft), null)
+    }
+
+    private fun encrypt(draft: Draft, sealed: ReadResult.Text?, wasEncrypted: Boolean, result: SendKey): Outgoing = when (result) {
+        is SendKey.Key -> {
+            if (!canEncrypt()) throw RefusedException(UNSUPPORTED)
+            val text = sealed?.text ?: passwords.decrypt(draft.text) ?: draft.text
+            if (getByteLength(text) > MAX_TEXT_BYTES) throw RefusedException(TOO_LONG)
+            val isReady = text.isEmpty() || sealed?.keyId == result.key.keyId
+            val encrypted = if (isReady) draft.text else hide(engine.encrypt(draft.channelId, text, result.key, draft.editedId), getCover())
+            Outgoing(encrypted, result.key)
+        }
+        SendKey.Blocked -> throw RefusedException(BLOCKED)
+        SendKey.NoMembers -> throw RefusedException(NO_MEMBERS)
+        SendKey.None -> if (wasEncrypted) throw RefusedException(NO_KEYS) else withPassword(draft)
+    }
+}

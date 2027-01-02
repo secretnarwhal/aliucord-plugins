@@ -1,0 +1,82 @@
+package com.github.secretnarwhal.securechats
+
+import com.aliucord.Utils
+import com.aliucord.api.PatcherAPI
+import com.aliucord.utils.ReflectUtils
+import com.aliucord.wrappers.ChannelWrapper.Companion.id
+import com.aliucord.wrappers.ChannelWrapper.Companion.isDM
+import com.aliucord.wrappers.ChannelWrapper.Companion.name
+import com.aliucord.wrappers.ChannelWrapper.Companion.recipients
+import com.aliucord.wrappers.ChannelWrapper.Companion.type
+import com.discord.api.channel.Channel
+import com.discord.models.message.Message
+import com.discord.stores.StoreStream
+import com.discord.widgets.chat.list.WidgetChatList
+import com.github.secretnarwhal.securechats.protocol.RawMessage
+import de.robv.android.xposed.XC_MethodHook
+import java.lang.reflect.Member
+import java.lang.reflect.Modifier
+
+private const val DM = 1
+private const val GROUP_DM = 3
+
+fun isPrivate(channel: Channel) = channel.type == DM || channel.type == GROUP_DM
+
+fun isGroup(channel: Channel) = channel.type == GROUP_DM
+
+/** Also finds threads. Returns null for channels that aren't loaded */
+fun findChannel(channelId: Long): Channel? = StoreStream.getChannels().findChannelById(channelId)
+
+/** Secure chats are never in servers. Channels that aren't loaded could be anything */
+fun isPublic(channelId: Long) = findChannel(channelId)?.let { !isPrivate(it) } ?: false
+
+fun getMyId(): Long = StoreStream.getUsers().me?.id ?: 0
+
+fun getUserName(userId: Long): String = StoreStream.getUsers().users[userId]?.username ?: userId.toString()
+
+fun getNames(userIds: List<Long>) = userIds.joinToString { getUserName(it) }
+
+fun getRecipientIds(channel: Channel): List<Long> = channel.recipients.orEmpty().map { it.id }
+
+fun getChatName(channelId: Long): String {
+    val channel = findChannel(channelId) ?: return channelId.toString()
+    val name = channel.name.orEmpty()
+    return if (isGroup(channel) && name.isNotEmpty()) name else getNames(getRecipientIds(channel))
+}
+
+/** When it was sent or last edited */
+fun getTime(message: Message): Long = (message.editedTimestamp ?: message.timestamp)?.g() ?: 0
+
+fun toRaw(message: Message) = RawMessage(message.id, message.author?.id ?: 0, message.content.orEmpty())
+
+/** Like copy() of data classes, whose parameters have no names in Discord's classes */
+fun <T : Any> T.with(field: String, value: Any?): T {
+    val copy = ReflectUtils.allocateInstance(javaClass)
+    var type: Class<*>? = javaClass
+    while (type != null) {
+        for (it in type.declaredFields) {
+            if (Modifier.isStatic(it.modifiers)) continue
+            it.isAccessible = true
+            it.set(copy, if (it.name == field) value else it.get(this))
+        }
+        type = type.superclass
+    }
+    return copy
+}
+
+/** Runs before the original method, but after the hooks of other plugins, so they can't add plaintext after it */
+fun PatcherAPI.last(method: Member, callback: (XC_MethodHook.MethodHookParam) -> Unit) {
+    patch(
+        method,
+        object : XC_MethodHook(PRIORITY_LOWEST) {
+            override fun beforeHookedMethod(param: MethodHookParam) = callback(param)
+        },
+    )
+}
+
+/** Draws the messages on the screen again */
+fun refreshMessages() {
+    Utils.mainThread.post {
+        Utils.widgetChatList?.let { WidgetChatList.`access$getAdapter$p`(it)?.notifyDataSetChanged() }
+    }
+}

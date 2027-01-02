@@ -1,0 +1,155 @@
+package com.github.secretnarwhal.securechats
+
+import com.github.secretnarwhal.securechats.protocol.ALICE
+import com.github.secretnarwhal.securechats.protocol.BOB
+import com.github.secretnarwhal.securechats.protocol.FakeDiscord
+import com.github.secretnarwhal.securechats.protocol.KotlinDevice
+import com.github.secretnarwhal.securechats.protocol.MAX_TEXT_BYTES
+import com.github.secretnarwhal.securechats.protocol.Promise
+import com.github.secretnarwhal.securechats.protocol.RawMessage
+import com.github.secretnarwhal.securechats.protocol.ReadResult
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+private const val PREFIX = "password:"
+
+/** In place of EncryptDMs */
+private class FakePasswords(val hasPassword: Boolean) : Passwords {
+    override fun encrypt(draft: Draft): String {
+        if (!hasPassword) return draft.text
+        if (draft.hasFiles) throw RefusedException("Files")
+        return if (decrypt(draft.text) != null) draft.text else PREFIX + draft.text.reversed()
+    }
+
+    override fun decrypt(text: String) = if (hasPassword && text.startsWith(PREFIX)) text.removePrefix(PREFIX).reversed() else null
+}
+
+class OutboxTest {
+    private val discord = FakeDiscord()
+    private val dm = discord.getDm(ALICE, BOB)
+    private val alice = discord.addDevice(ALICE)
+    private val bob = discord.addDevice(BOB)
+    private var isOff = false
+    private var canEncrypt = true
+
+    private fun createOutbox(device: KotlinDevice, hasPassword: Boolean = false) =
+        Outbox(device.engine, discord, FakePasswords(hasPassword), { isOff }, { canEncrypt }, { "hi" })
+
+    private fun Outbox.prepareNow(text: String, editedId: Long = 0, wasEncrypted: Boolean = false) =
+        discord.await(prepare(Draft(dm, text, editedId = editedId, wasEncrypted = wasEncrypted)), 30_000)
+
+    private fun refuse(task: () -> Unit) = assertThrows(RefusedException::class.java) { task() }.message
+
+    private class Sent(val text: String, val outgoing: Outgoing, val message: RawMessage)
+
+    /** Both write all the time while they get their first key. Returns what Alice sent, in this order */
+    private fun writeDuringStart(hasPassword: Boolean, delayMs: Long): List<Sent> {
+        val sent = ArrayList<Sent>()
+        val failures = ArrayList<Throwable>()
+        var count = 0
+        fun write(device: KotlinDevice, outbox: Outbox) {
+            val text = "text ${count++}"
+            outbox.prepare(Draft(dm, text)).whenDone({ outgoing ->
+                val message = discord.send(dm, device.userId, outgoing.text)
+                if (device === alice) sent += Sent(text, outgoing, message)
+            }, { failures += it })
+        }
+        for (device in listOf(alice, bob)) {
+            val outbox = createOutbox(device, hasPassword)
+            // Also right between two steps of the exchange
+            device.onSave = { if (count % 3 != 0) write(device, outbox) }
+            device.onFetch = {
+                val messages = discord.fetch(dm, device.engine.getRecord(dm)?.cursor, 100)
+                Promise<List<RawMessage>>(discord).also { result -> discord.wait(delayMs) { result.resolve(messages) } }
+            }
+            for (i in 0 until 400) discord.wait(i * 37L) { write(device, outbox) }
+        }
+        discord.wait(3000) { alice.start(dm) }
+        discord.pass(60_000)
+        assertEquals(emptyList<Throwable>(), failures + alice.errors + bob.errors)
+        assertTrue(alice.isSecure(dm) && bob.isSecure(dm))
+        return sent
+    }
+
+    @Test
+    fun `messages during the first exchange are encrypted exactly once`() {
+        val sent = writeDuringStart(true, 150)
+        val (withPassword, secure) = sent.partition { it.outgoing.key == null }
+        assertTrue(withPassword.size > 50 && secure.size > 50)
+        for (it in withPassword) assertEquals(PREFIX + it.text.reversed(), it.message.text)
+        for (it in secure) {
+            assertTrue(isSecureText(it.message.text))
+            val result = bob.engine.read(dm, it.message, discord.now) as ReadResult.Text
+            assertEquals(it.text, result.text)
+        }
+        assertTrue(sent.dropWhile { it.outgoing.key == null }.all { it.outgoing.key != null })
+    }
+
+    @Test
+    fun `nothing is unencrypted anymore after the first encrypted message`() {
+        for (delayMs in listOf(0L, 40L, 700L)) {
+            val test = OutboxTest()
+            val sent = test.writeDuringStart(false, delayMs)
+            val (plain, secure) = sent.partition { it.outgoing.key == null }
+            assertTrue(plain.isNotEmpty() && secure.isNotEmpty())
+            for (it in plain) assertEquals(it.text, it.message.text)
+            for (it in secure) assertTrue(isSecureText(it.message.text))
+            assertTrue(sent.dropWhile { it.outgoing.key == null }.all { it.outgoing.key != null })
+        }
+    }
+
+    @Test
+    fun `failed messages are encrypted again only if that is needed`() {
+        val outbox = createOutbox(alice, true)
+        val withPassword = outbox.prepareNow("one").text
+        assertEquals(withPassword, outbox.prepareNow(withPassword).text)
+
+        discord.connect(alice, bob)
+        val again = outbox.prepareNow(withPassword)
+        assertEquals("one", bob.read(dm, RawMessage(1, ALICE, again.text), discord.now))
+        assertEquals(again.text, outbox.prepareNow(again.text).text)
+
+        val edit = outbox.prepareNow(again.text, editedId = 5)
+        assertEquals("one", bob.read(dm, RawMessage(5, ALICE, edit.text), discord.now))
+    }
+
+    @Test
+    fun `turning encryption off only changes new messages`() {
+        discord.connect(alice, bob)
+        isOff = true
+        assertNull(createOutbox(alice).prepareNow("plain").key)
+        assertEquals(PREFIX + "ba", createOutbox(alice, true).prepareNow("ab").text)
+        assertNotNull(createOutbox(alice).prepareNow("edit", 5, true).key)
+    }
+
+    @Test
+    fun `what can't be encrypted is refused`() {
+        val outbox = createOutbox(alice)
+        discord.connect(alice, bob)
+        assertEquals(TOO_LONG, refuse { outbox.prepareNow("ä".repeat(MAX_TEXT_BYTES / 2 + 1)) })
+        canEncrypt = false
+        assertEquals(UNSUPPORTED, refuse { outbox.prepareNow("text") })
+        canEncrypt = true
+
+        // A new device of Bob
+        discord.devices.remove(bob)
+        discord.addDevice(BOB, "new").start(dm)
+        discord.pass()
+        assertEquals(BLOCKED, refuse { outbox.prepareNow("text") })
+        isOff = true
+        assertEquals("text", outbox.prepareNow("text").text)
+        isOff = false
+
+        alice.engine.stop()
+        assertEquals(NO_KEYS, refuse { outbox.prepareNow("text") })
+    }
+
+    @Test
+    fun `an edit of an encrypted message never loses its encryption`() {
+        assertEquals(NO_KEYS, refuse { createOutbox(alice, true).prepareNow("edit", 5, true) })
+    }
+}

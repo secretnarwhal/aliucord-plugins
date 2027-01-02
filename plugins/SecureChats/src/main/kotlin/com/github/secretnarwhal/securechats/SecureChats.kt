@@ -1,0 +1,79 @@
+package com.github.secretnarwhal.securechats
+
+import android.content.Context
+import com.aliucord.Utils
+import com.aliucord.annotations.AliucordPlugin
+import com.aliucord.entities.Plugin
+import java.util.concurrent.atomic.AtomicBoolean
+
+private const val REFRESH_DELAY_MS = 500L
+private const val SHEET = "SecureChat"
+
+@AliucordPlugin(requiresRestart = false)
+@Suppress("unused")
+class SecureChats : Plugin() {
+    private class Running(val chats: Chats, val files: Files, val sending: Sending, val notifications: Notifications)
+
+    @Volatile private var running: Running? = null
+    private val isRefreshing = AtomicBoolean()
+
+    override fun start(context: Context) {
+        val chats = Chats(context, settings, logger, EncryptDMsLink)
+        val files = Files(context, chats, logger, ::refresh)
+        val sending = Sending(chats, files, patcher, logger, ::openChat)
+        val notifications = Notifications(chats, patcher)
+        running = Running(chats, files, sending, notifications)
+
+        // First, so that nothing is sent unencrypted if something else fails
+        sending.start()
+        chats.addListener(::refresh)
+        Receiving(chats, patcher, logger).start()
+        Rendering(chats, files, patcher, logger).start()
+        files.start()
+        commands.registerCommand("secure", "Start a secure chat here, compare codes, or answer a warning", emptyList()) {
+            openChat(it.channelId)
+            null
+        }
+        settingsTab = SettingsTab(SettingsPage::class.java).withArgs(chats, files, logger)
+        notifications.start()
+    }
+
+    override fun stop(context: Context) {
+        patcher.unpatchAll()
+        commands.unregisterAll()
+        running?.chats?.stop()
+        running?.files?.stop()
+        running = null
+        refreshMessages()
+    }
+
+    /** For EncryptDMs: whether this plugin decides how messages are encrypted in this channel */
+    fun handles(channelId: Long): Boolean = running?.sending?.isReady == true && !isPublic(channelId)
+
+    /** For EncryptDMs: whether this is encrypted already */
+    fun isSecureMessage(content: String): Boolean = isSecureText(content)
+
+    private fun openChat(channelId: Long) {
+        Utils.mainThread.post {
+            val chats = running?.chats ?: return@post
+            val manager = Utils.appActivity.supportFragmentManager
+            // There is no window while Discord is in the background
+            if (manager.isStateSaved || manager.findFragmentByTag(SHEET) != null) return@post
+            SecureChatSheet(chats, logger, channelId).show(manager, SHEET)
+        }
+    }
+
+    /** Many things change at once when a chat is loaded */
+    private fun refresh() {
+        if (!isRefreshing.compareAndSet(false, true)) return
+        Utils.mainThread.postDelayed({
+            isRefreshing.set(false)
+            try {
+                running?.notifications?.update()
+            } catch (e: Throwable) {
+                logger.error("The notifications couldn't be changed", e)
+            }
+            refreshMessages()
+        }, REFRESH_DELAY_MS)
+    }
+}

@@ -122,10 +122,8 @@ class ProtocolTest {
 
         val session = a.session!!
         val place = Place(dm, alice)
-        val meta = """{"filename":"höhle.txt","mimeType":"text/plain"}""".toByteArray()
-        val file = startFile(session, place)
-        val plain = concat(uint(time, 6), uint(meta.size.toLong(), 2), meta, "Hello file".toByteArray())
-        val sealed = concat(file.head, seal(file.key, plain, file.aad, aliceRandom))
+        val meta = """{"filename":"höhle.txt","mimeType":"text/plain"}"""
+        val sealed = sealFile(startFile(session, place), FileContent(time, meta, "Hello file".toByteArray()), aliceRandom)
         assertEquals(vectors["file"].text("file"), toBase64(sealed))
 
         val groupVector = vectors["group"]
@@ -168,9 +166,9 @@ class ProtocolTest {
             }
             val file = fromBase64(vectors["file"].text("file"))
             assertEquals(key.keyId, readFileHeader(file.copyOf(FILE_HEADER_BYTES))!!.keyId)
-            val fileKey = startFile(key, place)
-            val content = open(fileKey.key, file.copyOfRange(FILE_HEADER_BYTES, file.size), fileKey.aad)
-            assertTrue(String(content).endsWith("Hello file"))
+            val content = openFile(startFile(key, place), file)
+            assertTrue("höhle.txt" in content.meta)
+            assertEquals("Hello file", String(content.bytes))
 
             val linkKey = fromHex(vectors.text("linkKeyOfAlice"))
             val entries = openDevicesMessage(parse(vectors.text("devices"))!!.bytes, linkKey, alice, dm)

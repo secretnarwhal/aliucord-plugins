@@ -136,6 +136,22 @@ fun readFileHeader(head: ByteArray): FileHeader? {
     return FileHeader(reader.number(4), toHex(reader.bytes(8)))
 }
 
+/** [meta] is JSON with the filename and mimeType */
+class FileContent(val time: Long, val meta: String, val bytes: ByteArray)
+
+fun sealFile(file: FileKey, content: FileContent, random: Random): ByteArray {
+    val meta = content.meta.toByteArray()
+    if (meta.size > 0xffff) throw ProtocolException("The name is too long")
+    val plain = concat(uint(content.time, 6), uint(meta.size.toLong(), 2), meta, content.bytes)
+    return concat(file.head, seal(file.key, plain, file.aad, random))
+}
+
+fun openFile(file: FileKey, sealed: ByteArray): FileContent {
+    val reader = Reader(open(file.key, sealed.copyOfRange(FILE_HEADER_BYTES, sealed.size), file.aad))
+    val time = reader.number(6)
+    return FileContent(time, toUtf8(reader.bytes(reader.int(2))), reader.rest())
+}
+
 // Requests to post something again
 
 object Wanted {

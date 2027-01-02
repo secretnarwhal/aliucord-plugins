@@ -27,7 +27,7 @@ private const val MAX_QR_KEYS = 400
 
 /** A linked device that has no key yet finds one in the messages of this time, because keys are replaced every week */
 private const val CATCH_UP_MS = ROTATE_AFTER_MS + DAY_MS
-private const val WRONG_TIME_MS = 10 * 60 * 1000L
+const val WRONG_TIME_MS = 10 * 60 * 1000L
 
 /** [userIds] are the others, [lastMessageId] is null if there is none */
 class Channel(val isGroup: Boolean, val userIds: List<Long>, val lastMessageId: Long?)
@@ -160,7 +160,7 @@ class Engine(
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val nonces = LinkedHashMap<String, Long>()
     private val promises = Promises(platform.executor)
-    private val random = platform.random
+    val random = platform.random
 
     @Volatile private var isStopped = false
 
@@ -690,21 +690,32 @@ class Engine(
                     else -> promises.resolved(SendKey.None)
                 }
             }.then { key ->
-                if (key !is SendKey.Key) return@then promises.resolved(key)
-                count(channelId)
-                val isDue = !channel.isGroup && shouldRotate(getState(channelId), now())
+                checkRunning()
+                val isDue = !channel.isGroup && key is SendKey.Key && shouldRotate(getState(channelId), now())
                 // The message doesn't have to wait for this
                 if (isDue) inBackground(enqueue(channelId) { rotateIfDue(channelId) })
-                save(channelId).map { key }
+                promises.resolved(key)
             }
         }
     }
 
-    /** Encrypts for a key from [prepareSend]. [editedId] is 0 for new messages */
-    fun encrypt(channelId: Long, text: String, key: MessageKey, editedId: Long = 0) =
-        encryptText(text, now(), key, Place(channelId, userId), random, editedId)
+    private fun countSent(channelId: Long) = inBackground(
+        promises.start {
+            count(channelId)
+            save(channelId)
+        },
+    )
 
-    fun startFile(channelId: Long, key: MessageKey) = startFile(key, Place(channelId, userId))
+    /** Encrypts for a key from [prepareSend]. [editedId] is 0 for new messages */
+    fun encrypt(channelId: Long, text: String, key: MessageKey, editedId: Long = 0): String {
+        countSent(channelId)
+        return encryptText(text, now(), key, Place(channelId, userId), random, editedId)
+    }
+
+    fun startFile(channelId: Long, key: MessageKey): FileKey {
+        countSent(channelId)
+        return startFile(key, Place(channelId, userId))
+    }
 
     // Reading messages
 
@@ -1004,6 +1015,8 @@ class Engine(
     }
 
     fun getRecord(channelId: Long): ChatRecord? = records[channelId]
+
+    fun getSecureChannels(): List<Long> = records.entries.filter { it.value.isSecure }.map { it.key }
 
     /** Called on the thread of the executor after each change */
     fun subscribe(listener: () -> Unit) {

@@ -1,0 +1,270 @@
+package com.github.secretnarwhal.securechats
+
+import com.aliucord.Logger
+import com.aliucord.Utils
+import com.aliucord.api.PatcherAPI
+import com.aliucord.utils.RxUtils
+import com.aliucord.utils.RxUtils.subscribe
+import com.discord.api.activity.Activity
+import com.discord.api.application.Application
+import com.discord.api.message.MessageReference
+import com.discord.api.message.activity.MessageActivity
+import com.discord.api.message.allowedmentions.MessageAllowedMentions
+import com.discord.models.user.User
+import com.discord.restapi.PayloadJSON
+import com.discord.restapi.RestAPIParams
+import com.discord.stores.StoreMessages
+import com.discord.stores.StoreStream
+import com.discord.utilities.captcha.CaptchaHelper
+import com.discord.utilities.messagesend.MessageResult
+import com.discord.utilities.rest.RestAPI
+import com.discord.widgets.chat.MessageManager
+import com.github.secretnarwhal.securechats.protocol.Promise
+import com.github.secretnarwhal.securechats.protocol.parse
+import com.lytefast.flexinput.model.Attachment
+import de.robv.android.xposed.XC_MethodHook.MethodHookParam
+import de.robv.android.xposed.XposedBridge
+import okhttp3.MultipartBody
+import rx.Emitter
+import rx.Observable
+import java.lang.reflect.Method
+import java.util.Collections
+
+private const val FAILED = "Not sent: this couldn't be encrypted"
+private const val STICKERS = "Stickers can't be encrypted. Discord can see them."
+private val LONG = Long::class.javaPrimitiveType!!
+
+/** Encrypts what is sent, and keeps everything back that should be encrypted but isn't */
+class Sending(
+    private val chats: Chats,
+    private val files: Files,
+    private val patcher: PatcherAPI,
+    private val logger: Logger,
+    private val openChat: (channelId: Long) -> Unit,
+) {
+    private class Ready(val text: String, val attachments: List<Attachment<*>>)
+
+    private val withStickers = Collections.synchronizedSet(HashSet<Long>())
+
+    /** Whether all messages and edits of DMs and groups are handled here */
+    @Volatile var isReady = false
+        private set
+
+    fun start() {
+        // If Discord changed something, then whatever still works has to stop messages that aren't encrypted
+        val guards = tryAll(::guardTexts, ::guardFiles, ::guardEdits)
+        isReady = tryAll(::encryptMessages, ::encryptEdits)
+        val hasInput = tryAll(::checkInput)
+        chats.isBroken = !guards || !isReady || !hasInput
+    }
+
+    private fun tryAll(vararg installs: () -> Unit): Boolean {
+        var isDone = true
+        for (install in installs) {
+            try {
+                install()
+            } catch (e: Throwable) {
+                logger.error("This version of Discord isn't supported", e)
+                isDone = false
+            }
+        }
+        return isDone
+    }
+
+    /** Aliucord ignores exceptions in hooks and runs the original method, which would send the message unencrypted */
+    private inline fun refuseOnFailure(param: MethodHookParam, result: (Throwable) -> Any?, block: () -> Unit) {
+        try {
+            block()
+        } catch (e: Throwable) {
+            report(e)
+            param.result = result(e)
+        }
+    }
+
+    private fun report(error: Throwable) {
+        if (error !is RefusedException || error.cause != null) logger.error(FAILED, error)
+        Utils.showToast((error as? RefusedException)?.message ?: FAILED, true)
+    }
+
+    // The last checks before something leaves the phone
+
+    private fun check(channelId: Long, content: String?) {
+        if (!chats.isSafe(channelId, content)) throw RefusedException(FAILED)
+    }
+
+    private fun guardTexts() {
+        val method = RestAPI::class.java.getDeclaredMethod("sendMessage", LONG, RestAPIParams.Message::class.java)
+        patcher.last(method) { param ->
+            refuseOnFailure(param, ::failed) { check(param.args[0] as Long, (param.args[1] as RestAPIParams.Message).content) }
+        }
+    }
+
+    private fun guardFiles() {
+        val method = RestAPI::class.java
+            .getDeclaredMethod("sendMessage", LONG, PayloadJSON::class.java, Array<MultipartBody.Part>::class.java)
+        patcher.last(method) { param ->
+            refuseOnFailure(param, ::failed) {
+                val channelId = param.args[0] as Long
+                val message = PayloadJSON.`access$getData$p`(param.args[1] as PayloadJSON<*>) as RestAPIParams.Message
+                check(channelId, message.content)
+                if (chats.isProtected(channelId)) {
+                    for (part in param.args[2] as Array<*>) {
+                        if (!files.isEncryptedUpload((part as MultipartBody.Part).a.toString())) throw RefusedException(FAILED)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun guardEdits() {
+        val method = RestAPI::class.java.getDeclaredMethod("editMessage", LONG, LONG, RestAPIParams.Message::class.java)
+        patcher.last(method) { param ->
+            refuseOnFailure(param, ::failed) { check(param.args[0] as Long, (param.args[2] as RestAPIParams.Message).content) }
+        }
+    }
+
+    private fun failed(error: Throwable): Observable<*> = Observable.x<Any>(error)
+
+    // Encrypting
+
+    /** Everything that sends messages ends up in this function, also the share sheet and failed messages that are sent again */
+    private fun encryptMessages() {
+        val method = StoreMessages::class.java.getDeclaredMethod(
+            "sendMessage",
+            LONG,
+            User::class.java,
+            String::class.java,
+            List::class.java,
+            List::class.java,
+            List::class.java,
+            MessageReference::class.java,
+            MessageAllowedMentions::class.java,
+            Application::class.java,
+            Activity::class.java,
+            MessageActivity::class.java,
+            Long::class.javaObjectType,
+            Long::class.javaObjectType,
+            Int::class.javaObjectType,
+            CaptchaHelper.CaptchaPayload::class.java,
+        )
+        patcher.last(method) { param ->
+            refuseOnFailure(param, ::failed) {
+                if (!isPublic(param.args[0] as Long)) param.result = send(method, param.thisObject, param.args.clone())
+            }
+        }
+    }
+
+    private fun send(method: Method, store: Any, args: Array<Any?>): Observable<MessageResult> {
+        val channelId = args[0] as Long
+        val content = args[2] as String? ?: ""
+        @Suppress("UNCHECKED_CAST")
+        val attachments = (args[4] as List<Attachment<*>>?).orEmpty()
+        if (!(args[5] as List<*>?).isNullOrEmpty() && chats.isEncrypting(channelId) && withStickers.add(channelId)) Utils.showToast(STICKERS)
+
+        return Observable.o({ emitter ->
+            prepare(Draft(channelId, content, attachments.isNotEmpty()), attachments).whenDone({ ready ->
+                Utils.mainThread.post {
+                    try {
+                        args[2] = ready.text
+                        if (attachments.isNotEmpty()) args[4] = ready.attachments
+                        @Suppress("UNCHECKED_CAST")
+                        val sent = XposedBridge.invokeOriginalMethod(method, store, args) as Observable<MessageResult>
+                        sent.subscribe(RxUtils.createActionSubscriber({ emitter.onNext(it) }, { emitter.onError(it) }, { emitter.onCompleted() }))
+                    } catch (e: Throwable) {
+                        report(e)
+                        emitter.onError(e)
+                    }
+                }
+            }, { error ->
+                refuse(channelId, error)
+                giveBack(channelId, content)
+                emitter.onError(error)
+            })
+        }, Emitter.BackpressureMode.k)
+    }
+
+    /** The files always have the same key as the text */
+    private fun prepare(draft: Draft, attachments: List<Attachment<*>>): Promise<Ready> = chats.prepare(draft).then { outgoing ->
+        chats.inBackground {
+            val key = outgoing.key
+            Ready(outgoing.text, if (key == null) attachments else files.encrypt(draft.channelId, attachments, key))
+        }
+    }
+
+    private fun refuse(channelId: Long, error: Throwable) {
+        report(error)
+        if (error.message == BLOCKED) openChat(channelId)
+    }
+
+    /** The text box is empty already when this happens */
+    private fun giveBack(channelId: Long, content: String) {
+        if (content.isEmpty() || parse(content) != null) return
+        Utils.mainThread.post {
+            if (StoreStream.getChannelsSelected().id == channelId) StoreStream.getChat().replaceChatText(content)
+        }
+    }
+
+    private fun encryptEdits() {
+        val method = StoreMessages::class.java
+            .getDeclaredMethod("editMessage", LONG, LONG, String::class.java, MessageAllowedMentions::class.java)
+        patcher.last(method) { param ->
+            refuseOnFailure(param, { null }) {
+                val channelId = param.args[1] as Long
+                if (!isPublic(channelId)) {
+                    edit(method, param.thisObject, param.args.clone(), channelId)
+                    param.result = null
+                }
+            }
+        }
+    }
+
+    private fun edit(method: Method, store: Any, args: Array<Any?>, channelId: Long) {
+        val messageId = args[0] as Long
+        val original = StoreStream.getMessages().getMessage(channelId, messageId)?.content.orEmpty()
+        val draft = Draft(channelId, args[2] as String, editedId = messageId, wasEncrypted = isSecureText(original))
+        chats.prepare(draft).whenDone({ outgoing ->
+            args[2] = outgoing.text
+            Utils.mainThread.post {
+                try {
+                    XposedBridge.invokeOriginalMethod(method, store, args)
+                } catch (e: Throwable) {
+                    report(e)
+                }
+            }
+        }, { refuse(channelId, it) })
+    }
+
+    // Keeps the message in the text box if it is clear already that it can't be sent
+
+    private fun checkInput() {
+        val send = MessageManager::class.java.getDeclaredMethod(
+            "sendMessage",
+            String::class.java,
+            List::class.java,
+            MessageManager.AttachmentsRequest::class.java,
+            Long::class.javaObjectType,
+            List::class.java,
+            Boolean::class.javaPrimitiveType!!,
+            Function2::class.java,
+            Function2::class.java,
+            Function1::class.java,
+        )
+        patcher.last(send) { param ->
+            refuseOnFailure(param, { false }) {
+                checkInput(param.args[3] as Long? ?: StoreStream.getChannelsSelected().id, param.args[0] as String? ?: "")
+            }
+        }
+
+        val edit = MessageManager::class.java
+            .getDeclaredMethod("editMessage", LONG, LONG, String::class.java, Function2::class.java, Int::class.javaObjectType)
+        patcher.last(edit) { param ->
+            refuseOnFailure(param, { false }) { checkInput(param.args[1] as Long, param.args[2] as String? ?: "") }
+        }
+    }
+
+    private fun checkInput(channelId: Long, text: String) {
+        val problem = chats.getSendProblem(channelId, text) ?: return
+        if (problem == BLOCKED) openChat(channelId)
+        throw RefusedException(problem)
+    }
+}
