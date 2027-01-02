@@ -14,10 +14,12 @@ End-to-end encrypted DMs and group DMs without a shared password. Compatible wit
 3. Compare the code with the other person in a call or in person, then press "The codes are the same".
 
 Text and files are now encrypted. If nothing can be encrypted, nothing is sent and a message says why.
+Everybody in a chat needs version 1.2.3 or newer, because older ones can't read everything that this one sends.
 
 - In a group, one person presses "Encrypt this group". Everybody else who has SecureChats asks to join by themselves, now or
-  later, and anybody who is in can let them in. Nobody has to be online at the same time. All of them need version 1.2.0 or
-  newer.
+  later, and anybody who is in can let them in. Nobody has to be online at the same time.
+- People without SecureChats see a phrase like "Encrypted message". "What others see" in the menu changes it. Long messages
+  don't fit in there, so others see random letters that start with a dot.
 - The shield opens the menu of the chat, and so does `/secure`. Its bubble shows how many people want to join, or a "!" if
   something changed and you have to check it. Messages may be refused until you do.
 - "Turn encryption off here" in the menu makes a chat normal again.
