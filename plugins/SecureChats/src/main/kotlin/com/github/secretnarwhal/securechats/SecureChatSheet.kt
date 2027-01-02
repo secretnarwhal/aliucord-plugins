@@ -17,6 +17,9 @@ import com.github.secretnarwhal.securechats.protocol.getSafetyCode
 import com.github.secretnarwhal.securechats.protocol.getWarning
 
 private const val CODE_LINE = 4 * 6
+private const val DAMAGED_TEXT =
+    "The saved keys of this chat are damaged, so nothing is sent here. Start again with a new key, or restore a backup in the " +
+        "plugin's settings. Without one, old messages can't be read on this phone."
 
 /** Everything about the secure chat of one channel. It has the same texts as in PrivateCord */
 class SecureChatSheet(private val chats: Chats, private val logger: Logger, private val channelId: Long) : BottomSheet() {
@@ -80,7 +83,7 @@ class SecureChatSheet(private val chats: Chats, private val logger: Logger, priv
 
     private fun Views.showWaiting(engine: Engine, state: DmState, name: String) {
         body(
-            "Waiting for $name. Both of you need EncryptDMs or SecureChats, and this continues by itself once they are online." +
+            "Waiting for $name. Both of you need SecureChats, and this continues by itself once they are online." +
                 if (state.isSecure) " Nothing is sent in this chat until then." else " Until then this chat works like before.",
         )
         if (state.ready == null) {
@@ -89,8 +92,11 @@ class SecureChatSheet(private val chats: Chats, private val logger: Logger, priv
     }
 
     private fun Views.showStart(engine: Engine, state: DmState, name: String) {
+        val isDamaged = chats.isDamaged(channelId)
         body(
-            if (state.isSecure) {
+            if (isDamaged) {
+                DAMAGED_TEXT
+            } else if (state.isSecure) {
                 "Somebody writes encrypted here, but this phone doesn't have the key. If your computer does, link them or " +
                     "restore a backup in the plugin's settings. You can also start with a new key."
             } else {
@@ -99,7 +105,7 @@ class SecureChatSheet(private val chats: Chats, private val logger: Logger, priv
             },
         )
         action("Start secure chat") { engine.start(channelId) }
-        if (state.isSecure) showTurnOff()
+        if (state.isSecure || isDamaged) showTurnOff()
     }
 
     private fun Views.showSession(engine: Engine, state: DmState, session: Session, name: String, isUnsafe: Boolean) {
@@ -145,11 +151,13 @@ class SecureChatSheet(private val chats: Chats, private val logger: Logger, priv
                 "Everybody who has a secure chat with you gets a key for this group. People who join or leave get no access " +
                     "to what was written before or after.",
             )
+            if (chats.isDamaged(channelId)) body(DAMAGED_TEXT)
             action("Encrypt this group") {
                 engine.start(channelId).map {
                     if (it === SendKey.NoMembers) Utils.showToast("Start a secure chat with at least one person in this group first", true)
                 }
             }
+            if (chats.isDamaged(channelId)) showTurnOff()
             return
         }
 
@@ -163,7 +171,7 @@ class SecureChatSheet(private val chats: Chats, private val logger: Logger, priv
             val without = memberIds.filter { it !in session.readerIds }
             if (without.isNotEmpty()) {
                 body(
-                    "Can't read new messages: ${getNames(without)}. They need EncryptDMs or SecureChats, and a secure chat " +
+                    "Can't read new messages: ${getNames(without)}. They need SecureChats, and a secure chat " +
                         "with somebody in this group.",
                 )
             }

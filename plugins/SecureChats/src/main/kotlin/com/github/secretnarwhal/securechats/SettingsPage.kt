@@ -16,6 +16,7 @@ import com.aliucord.utils.DimenUtils
 import com.aliucord.views.TextInput
 import com.discord.utilities.view.text.TextWatcher
 import com.github.secretnarwhal.securechats.protocol.DEFAULT_COVER
+import com.github.secretnarwhal.securechats.protocol.Engine
 import com.github.secretnarwhal.securechats.protocol.MAX_COVER
 import com.github.secretnarwhal.securechats.protocol.ProtocolException
 import com.github.secretnarwhal.securechats.protocol.QrProgress
@@ -138,11 +139,11 @@ class SettingsPage(private val chats: Chats, private val files: Files, private v
     private fun openScanner() {
         var progress: QrProgress? = null
         val scanner = QrScanner(Utils.appActivity)
-        scanner.open("Open EncryptDMs on your computer, press “Link phone” and point the camera at the codes") { text ->
+        scanner.open("Open SecureChats on your computer, press “Link phone” and point the camera at the codes") { text ->
             val next = try {
                 addQrCode(progress, text)
             } catch (_: Exception) {
-                scanner.update("This isn't a code of EncryptDMs")
+                scanner.update("This isn't a code of SecureChats")
                 return@open
             }
             progress = next
@@ -209,15 +210,21 @@ class SettingsPage(private val chats: Chats, private val files: Files, private v
         if (password.length < MIN_PASSWORD_LENGTH) {
             Utils.showToast("Not saved: use at least $MIN_PASSWORD_LENGTH characters")
         } else if (engine != null) {
-            Utils.showToast("Saving…")
-            engine.getTransfer().then { transfer ->
-                chats.inBackground {
-                    val backup = createBackup(transfer, password, engine.random)
-                    val date = SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(Date())
-                    files.save("encryptdms-$date.vcbak") { it.write(backup) }
-                }
-            }.whenDone({ Utils.showToast("Saved to your downloads") }, { fail("The backup couldn't be saved", it) })
+            askPassword("Repeat the password", "With a typing mistake you couldn't open the backup.") { repeated ->
+                if (repeated == password) save(engine, password) else Utils.showToast("Not saved: the passwords are different", true)
+            }
         }
+    }
+
+    private fun save(engine: Engine, password: String) {
+        Utils.showToast("Saving…")
+        engine.getTransfer().then { transfer ->
+            chats.inBackground {
+                val backup = createBackup(transfer, password, engine.random)
+                val date = SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(Date())
+                files.save("secure-chats-$date.vcbak") { it.write(backup) }
+            }
+        }.whenDone({ Utils.showToast("Saved to your downloads") }, { fail("The backup couldn't be saved", it) })
     }
 
     private fun pickBackup() = ask(ActivityResultContracts.GetContent(), "*/*") { uri ->

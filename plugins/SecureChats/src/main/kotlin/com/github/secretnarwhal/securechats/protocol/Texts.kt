@@ -34,6 +34,7 @@ fun getWarning(offer: Offer, name: String, isNew: Boolean) = when (offer) {
 }
 
 const val PLAIN = "Not encrypted"
+const val PASSWORD_ONLY = "Password only"
 
 fun getProblem(problem: Problem) = when (problem) {
     Problem.MISSING -> "This device doesn't have the key of this message"

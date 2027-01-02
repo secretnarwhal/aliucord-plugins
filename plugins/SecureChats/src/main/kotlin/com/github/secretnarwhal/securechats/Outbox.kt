@@ -15,6 +15,7 @@ import java.util.concurrent.Executor
 const val UNSUPPORTED = "Not sent: SecureChats doesn't work with this version of Discord. Turn off encryption to send"
 const val BLOCKED = "Not sent: this chat waits for a new key, or for you to decide about one"
 const val NO_KEYS = "Not sent: the keys of this chat couldn't be loaded. Try again in a moment"
+const val DAMAGED = "Not sent: the saved keys of this chat are damaged. Use /secure to start again"
 const val TOO_LONG = "Not sent: this is too long to encrypt. Split it into shorter messages"
 private const val NO_MEMBERS =
     "Not sent: nobody in this group has a secure chat with you. Start one with somebody here, or turn off encryption"
@@ -54,6 +55,7 @@ class Outbox(
     private val executor: Executor,
     private val passwords: Passwords,
     private val isOff: (channelId: Long) -> Boolean,
+    private val isDamaged: (channelId: Long) -> Boolean,
     private val canEncrypt: () -> Boolean,
     private val getCover: () -> String,
 ) {
@@ -64,6 +66,7 @@ class Outbox(
         val wasEncrypted = sealed != null || draft.wasEncrypted
         if (isOff(draft.channelId) && !wasEncrypted) return Promises(executor).done.map { withPassword(draft) }
 
+        if (isDamaged(draft.channelId)) return Promises(executor).rejected(RefusedException(DAMAGED))
         return engine.prepareSend(draft.channelId)
             .recover { throw RefusedException(NO_KEYS, it) }
             .map { encrypt(draft, sealed, wasEncrypted, it) }
