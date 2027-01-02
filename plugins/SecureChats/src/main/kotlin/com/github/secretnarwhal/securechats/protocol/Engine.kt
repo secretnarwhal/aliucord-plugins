@@ -7,6 +7,9 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 // Connects the protocol to a chat app: loads what was missed, saves, posts and asks for what is missing
 
+/** The user let somebody in, but saw another wish to join than the newest one. That could come from somebody else */
+const val ASKED_AGAIN = "They asked again in the meantime"
+
 /** Messages can arrive in another order than that of their ids */
 private const val SETTLE_MS = 1000L
 private const val REQUEST_DELAY_MS = 10_000L
@@ -1428,7 +1431,7 @@ class Engine(
         val seen = wish ?: getGroup(channelId).asked[memberId]?.hash
         return decideMember(channelId, memberId) {
             val asked = getGroup(channelId).asked[memberId]
-            check(asked?.hash == seen) { "They asked again in the meantime" }
+            check(asked?.hash == seen) { ASKED_AGAIN }
             if (asked?.hasDmKey == true) {
                 // They don't use the one that the user let in instead
                 changePair(channelId, memberId) { copy(replacesDm = null) }

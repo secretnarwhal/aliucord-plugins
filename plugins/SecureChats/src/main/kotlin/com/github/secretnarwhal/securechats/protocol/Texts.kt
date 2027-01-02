@@ -259,6 +259,13 @@ fun describeOther(other: OtherView, view: GroupView, userId: Long, getName: (Lon
     )
 }
 
+/** What to tell the user if something in the menu fails */
+fun describeFailure(error: Throwable) = if (error.message == ASKED_AGAIN) {
+    "They asked again just now, so this was stopped to be safe. Look at it again and press the button once more"
+} else {
+    "That didn't work. Check your connection and try again"
+}
+
 /** For the bubble on the button. Returns null if there is nothing to answer */
 fun describeAttention(attention: Attention): String? {
     val people = when (attention.count) {

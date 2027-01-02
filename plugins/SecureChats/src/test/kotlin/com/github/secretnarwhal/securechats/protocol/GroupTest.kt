@@ -711,7 +711,9 @@ class GroupTest {
         discord.send(GROUP, BOB, toText(createJoin(GROUP, BOB, alice.current.keyId, init, emptyMap())))
         discord.pass()
         assertNotEquals(member.wish, alice.getMember(BOB).wish)
-        assertThrows(Exception::class.java) { discord.await(alice.engine.letIn(GROUP, BOB, false, member.wish), 90_000) }
+        val error = assertThrows(Exception::class.java) { discord.await(alice.engine.letIn(GROUP, BOB, false, member.wish), 90_000) }
+        assertTrue(describeFailure(error).startsWith("They asked again just now"))
+        assertTrue(describeFailure(IllegalStateException("offline")).startsWith("That didn't work"))
         assertEquals(MemberState.ASKS, alice.getMember(BOB).state)
     }
 

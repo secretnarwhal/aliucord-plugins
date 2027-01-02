@@ -7,6 +7,7 @@ import com.github.secretnarwhal.securechats.protocol.DmState
 import com.github.secretnarwhal.securechats.protocol.Engine
 import com.github.secretnarwhal.securechats.protocol.Promise
 import com.github.secretnarwhal.securechats.protocol.Session
+import com.github.secretnarwhal.securechats.protocol.describeFailure
 import com.github.secretnarwhal.securechats.protocol.getSafetyCode
 
 const val DAMAGED_TEXT =
@@ -41,7 +42,7 @@ abstract class Menu(
             onChange()
             onPress().whenDone({ finish(text) }, { error ->
                 logger.error("An action failed", error)
-                Utils.showToast("That didn't work. Check your connection and try again")
+                Utils.showToast(describeFailure(error))
                 finish(text)
             })
         }
