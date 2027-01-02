@@ -27,9 +27,13 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 private const val MAX_PAGE_BYTES = 512 * 1024
-private const val MAX_FILE_BYTES = 32 * 1024 * 1024
+
+/** They are loaded without asking, like small attachments */
+private const val MAX_FILE_BYTES = 8 * 1024 * 1024
 private const val MAX_READS = 20
-private const val MAX_PARALLEL = 4
+
+/** Pictures need much memory while they are made smaller */
+private const val MAX_PARALLEL = 2
 private const val KEEP_THREADS_S = 30L
 private const val FAILED_DELAY_MS = 30_000
 private const val THUMBNAIL_PIXELS = 720

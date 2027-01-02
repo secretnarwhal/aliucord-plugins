@@ -1,9 +1,14 @@
-version = "1.0.0"
+version = "1.1.0"
 description = "End-to-end encrypted DMs and group DMs. The keys never leave your devices."
 
 aliucord {
     changelog.set(
         """
+        # 1.1.0
+        * Links in secure chats have previews. The settings can allow every site, otherwise only well-known ones have them
+        * Attached videos play when you tap them
+        * Pictures that can't be shown can be saved
+
         # 1.0.0
         * Secure chats in DMs and group DMs, compatible with PrivateCord
         """.trimIndent(),
