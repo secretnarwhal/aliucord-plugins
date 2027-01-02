@@ -9,14 +9,18 @@ End-to-end encrypted DMs and group DMs without a shared password. Compatible wit
 
 1. Copy `SecureChats.zip` to `Aliucord/plugins/` on the phone, then fully close and reopen Aliucord. If EncryptDMs is
    installed too, update it to 1.1.0 or newer at the same time.
-2. Open the DM, run `/secure` and press "Start secure chat". It continues by itself once the other person is online.
+2. Open the DM, tap the shield at the top and press "Start secure chat". It continues by itself once the other
+   person is online.
 3. Compare the code with the other person in a call or in person, then press "The codes are the same".
 
 Text and files are now encrypted. If nothing can be encrypted, nothing is sent and a message says why.
 
-- If the key of the other person changes, sending stops until you accept the new key with `/secure`.
-- For a group, start a secure chat with at least one member first, then run `/secure` in the group.
-- "Turn encryption off here" in `/secure` makes a chat normal again.
+- In a group, one person presses "Encrypt this group". Everybody else who has SecureChats asks to join by themselves, now or
+  later, and anybody who is in can let them in. Nobody has to be online at the same time. All of them need version 1.2.0 or
+  newer.
+- The shield opens the menu of the chat, and so does `/secure`. Its bubble shows how many people want to join, or a "!" if
+  something changed and you have to check it. Messages may be refused until you do.
+- "Turn encryption off here" in the menu makes a chat normal again.
 - Linking with a computer and backups are in the settings of the plugin.
 
 Keys are stored encrypted with the Android Keystore. They are gone if Discord is uninstalled, so save a backup.

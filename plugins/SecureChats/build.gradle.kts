@@ -1,9 +1,15 @@
-version = "1.1.0"
+version = "1.2.0"
 description = "End-to-end encrypted DMs and group DMs. The keys never leave your devices."
 
 aliucord {
     changelog.set(
         """
+        # 1.2.0
+        * Start a secure chat in the group itself, without secure chats with its members first
+        * People who install SecureChats later ask to join by themselves, and everybody who is in can let them in
+        * A new menu shows who can read a group. Members can be let in, removed and verified there
+        * A button at the top of DMs and groups, with a bubble if somebody waits for your answer
+
         # 1.1.0
         * Links in secure chats have previews. The settings can allow every site, otherwise only well-known ones have them
         * Attached videos play when you tap them
