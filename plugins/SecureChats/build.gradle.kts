@@ -1,9 +1,15 @@
-version = "1.2.1"
+version = "1.2.2"
 description = "End-to-end encrypted DMs and group DMs. The keys never leave your devices."
 
 aliucord {
     changelog.set(
         """
+        # 1.2.2
+        * Long texts are split into several messages
+        * Your text and files stay in the box until the keys of the chat are checked
+        * It tells you once if nobody else can read a group yet
+        * The label under messages only says whether they are encrypted. Hold a message and tap "Encryption details" to see what Discord sees, the number of the key, and whether the sender is verified
+
         # 1.2.1
         * Messages that are hidden in a phrase or emoji can be read. Update to see what people on desktop and Valenced send now
         * Your text stays in the box if a message can't be sent
