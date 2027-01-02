@@ -206,6 +206,11 @@ class AttackTest {
             assertEquals(reason, 0, discord.getLog(CAROL, Type.JOIN).size)
             assertEquals("not-let-in", discord.getProblem(carol, GROUP))
 
+            // Dave's chat could be what theirs became, so they are asked once
+            for (device in listOf(alice, bob)) {
+                assertEquals(reason, if (reason == "rival") GroupState.CHOOSE else GroupState.IN, device.view.state)
+                device.stay(device.view.others.map { it.id })
+            }
             // The next key shows a chat to choose
             discord.pass(ROTATE_AFTER_MS)
             discord.say(alice)
@@ -289,13 +294,16 @@ class AttackTest {
             assertFalse(alice.getMember(BOB).canCompare)
 
             if (!hasDm) continue
-            // Once the real 1:1 chat has a new key it counts again, and then the group gets a new key as well
+            // The real one goes on with the 1:1 chat, so the user has to decide. Then it counts again, and the group gets a new key
             bob.isOnline = true
             bob.hides = { it.senderId == BOB }
             discord.pass(25 * HOUR_MS)
             discord.say(alice, channelId, "x")
             discord.pass()
             assertNotEquals(MemberState.VERIFIED, alice.getMember(BOB).state)
+            val offer = alice.getOffer(BOB)
+            assertTrue(offer is Offer.Previous)
+            discord.await(alice.engine.accept(GROUP, offer!!, BOB), 90_000)
             discord.assertSecret(session, alice)
             assertEquals(MemberState.VERIFIED, alice.getMember(BOB).state)
         }

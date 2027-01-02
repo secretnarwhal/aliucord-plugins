@@ -2,12 +2,21 @@ package com.github.secretnarwhal.securechats
 
 import com.github.secretnarwhal.securechats.protocol.ALICE
 import com.github.secretnarwhal.securechats.protocol.BOB
+import com.github.secretnarwhal.securechats.protocol.CAROL
 import com.github.secretnarwhal.securechats.protocol.FakeDiscord
+import com.github.secretnarwhal.securechats.protocol.GROUP
 import com.github.secretnarwhal.securechats.protocol.KotlinDevice
 import com.github.secretnarwhal.securechats.protocol.MAX_TEXT_BYTES
 import com.github.secretnarwhal.securechats.protocol.Promise
 import com.github.secretnarwhal.securechats.protocol.RawMessage
 import com.github.secretnarwhal.securechats.protocol.ReadResult
+import com.github.secretnarwhal.securechats.protocol.Replaced
+import com.github.secretnarwhal.securechats.protocol.current
+import com.github.secretnarwhal.securechats.protocol.forgeKey
+import com.github.secretnarwhal.securechats.protocol.letIn
+import com.github.secretnarwhal.securechats.protocol.replace
+import com.github.secretnarwhal.securechats.protocol.startGroup
+import com.github.secretnarwhal.securechats.protocol.view
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -156,6 +165,40 @@ class OutboxTest {
 
         alice.engine.stop()
         assertEquals(NO_KEYS, refuse { outbox.prepareNow("text") })
+    }
+
+    @Test
+    fun `a group sends nothing before it is clear who can read it`() {
+        fun check(expected: String, device: KotlinDevice) {
+            val drafts = listOf(
+                Draft(GROUP, "text"),
+                Draft(GROUP, "", hasFiles = true),
+                Draft(GROUP, "edit", editedId = 5, wasEncrypted = true),
+            )
+            for (hasPassword in listOf(false, true)) for (draft in drafts) {
+                val outbox = createOutbox(device, hasPassword)
+                assertEquals(expected, refuse { discord.await(outbox.prepare(draft), 3000) })
+            }
+        }
+
+        discord.startGroup(alice)
+        check(NO_MEMBERS, alice)
+        check(NOT_LET_IN, bob)
+        discord.letIn(alice, BOB)
+        discord.pass()
+        assertNotNull(discord.await(createOutbox(bob).prepare(Draft(GROUP, "text"))).key)
+
+        discord.forgeKey(CAROL, listOf(ALICE, BOB), replaces = Replaced(1, "1".repeat(16)))
+        discord.pass()
+        check(BLOCKED, bob)
+        discord.await(bob.engine.stay(GROUP, bob.view.others.map { it.id }), 30_000)
+        assertNotNull(discord.await(createOutbox(bob).prepare(Draft(GROUP, "text"))).key)
+
+        // The next key lets in Carol, but there is no copy for Bob. He can't know if that is right
+        alice.isOnline = false
+        discord.forgeKey(ALICE, listOf(BOB, CAROL), replaces = replace(bob.current))
+        discord.pass(0)
+        check(NO_COPY, bob)
     }
 
     @Test

@@ -242,6 +242,169 @@ class RosterTest {
     }
 
     @Test
+    fun `somebody who was removed can't hide that by deleting who they let in`() {
+        // wasOut: Alice was removed once before, so Bob knows her
+        for (isEdited in listOf(false, true)) for (isStaying in listOf(false, true)) for (wasOut in listOf(false, true)) {
+            val group = createTestGroup(ALICE, BOB, DAVE)
+            val discord = group.discord
+            val (alice, bob, dave) = group.devices
+            if (wasOut) discord.startGroup(dave, bob, alice) else discord.startGroup(dave, bob)
+            if (wasOut) {
+                discord.removeMember(dave, ALICE)
+                discord.askToJoin(alice)
+            }
+            for (device in listOf(bob, dave)) discord.say(device)
+            bob.isOnline = false
+            discord.letIn(dave, ALICE)
+            discord.pass()
+            discord.say(alice)
+            val added = discord.getLog(DAVE, Type.GROUP_KEY).last()
+            discord.removeMember(alice, DAVE)
+            discord.pass()
+            val old = capture(dave)
+            if (isEdited) discord.edit(GROUP, added, "x") else discord.remove(GROUP, added.id)
+
+            discord.connect(bob)
+            // Dave can also ask to be let in, but he still counts as somebody who can read Bob's chat
+            discord.forgeJoin(DAVE, BOB, old.keyId)
+            discord.pass()
+            val view = bob.view
+            assertEquals(GroupState.CHOOSE, view.state)
+            assertFalse(view.hasChat)
+            assertEquals(listOf(ALICE), view.others.map { it.makerId })
+            assertTrue(bob.hasWarning)
+            assertTrue(isAsking(bob.getMember(DAVE).state) && DAVE in view.memberIds)
+            assertEquals("blocked", discord.getProblem(bob, GROUP))
+
+            if (isStaying) {
+                discord.await(bob.engine.stay(GROUP, view.others.map { it.id }), 90_000)
+                discord.say(bob)
+                // The same person can't ask again
+                discord.forgeKey(ALICE, listOf(BOB), replaces = Replaced(1, "1".repeat(16)))
+                discord.pass()
+                discord.say(bob)
+                continue
+            }
+            discord.askToJoin(bob, view.others[0].id)
+            discord.letIn(alice, BOB)
+            discord.pass()
+            discord.assertSecret(old, bob, alice)
+            assertEquals(alice.current.keyId, bob.current.keyId)
+            assertEquals(MemberState.IN, bob.getMember(ALICE).state)
+            assertEquals(MemberState.ASKS_AGAIN, bob.getMember(DAVE).state)
+        }
+    }
+
+    @Test
+    fun `somebody who was removed can't let newcomers into their own chat without a question`() {
+        val group = createTestGroup(ALICE, BOB, DAVE)
+        val discord = group.discord
+        val (alice, bob, dave) = group.devices
+        discord.only(bob, dave)
+        discord.startGroup(dave)
+        discord.only(alice, dave)
+        discord.askToJoin(alice)
+        discord.letIn(dave, ALICE)
+        discord.pass()
+        discord.say(alice)
+        val added = discord.getLog(DAVE, Type.GROUP_KEY).last()
+        // His device goes on as if nothing happened
+        dave.hides = { it.senderId == ALICE && parse(it.text)?.type == Type.GROUP_KEY }
+        discord.removeMember(alice, DAVE)
+        discord.pass()
+        discord.remove(GROUP, added.id)
+
+        discord.only(bob, dave)
+        assertEquals(GroupState.OUT, bob.view.state)
+        discord.askToJoin(bob)
+        discord.letIn(dave, BOB)
+        discord.pass()
+        val view = bob.view
+        assertEquals(GroupState.CHOOSE, view.state)
+        assertEquals(listOf(ALICE), view.others.map { it.makerId })
+        assertEquals("blocked", discord.getProblem(bob, GROUP))
+
+        discord.only(alice, bob, dave)
+        discord.askToJoin(bob, view.others[0].id)
+        discord.letIn(alice, BOB)
+        discord.pass()
+        val message = discord.say(bob)
+        discord.pass()
+        assertEquals("secret", discord.see(alice, GROUP, message))
+        assertEquals("MISSING", discord.see(dave, GROUP, message))
+    }
+
+    @Test
+    fun `an outsider can ask only once, and somebody who is in both chats answers it`() {
+        val group = createTestGroup(ALICE, BOB, CAROL, ERIN)
+        val discord = group.discord
+        val (alice, bob, carol) = group.devices
+        discord.startGroup(alice, bob)
+        discord.say(bob)
+        var count = 0
+
+        fun ask(userId: Long, memberIds: List<Long>) =
+            discord.forgeKey(userId, memberIds, replaces = Replaced(1, "${1000000000000000 + count++}")).also { discord.pass() }
+
+        val first = ask(ERIN, listOf(ALICE, BOB, CAROL))
+        // Nobody who isn't in there is asked
+        assertEquals(listOf(GroupState.CHOOSE, GroupState.CHOOSE, GroupState.OUT), listOf(alice, bob, carol).map { it.view.state })
+        for (device in listOf(alice, bob)) discord.await(device.engine.stay(GROUP, device.view.others.map { it.id }), 90_000)
+        repeat(3) { ask(ERIN, listOf(ALICE, BOB, CAROL)) }
+        discord.assertSecret(first, alice, bob)
+
+        // Starting another chat doesn't take back the question
+        ask(CAROL, listOf(ALICE, BOB))
+        for (isRestart in listOf(false, true)) {
+            if (isRestart) discord.forgeKey(CAROL, listOf(ALICE, BOB))
+            discord.pass()
+            assertEquals(GroupState.CHOOSE, bob.view.state)
+            assertEquals("blocked", discord.getProblem(bob, GROUP))
+        }
+        // Alice missed the question of somebody else, and Bob goes on with that chat
+        val other = ask(CAROL, listOf(ALICE, BOB))
+        assertEquals(GroupState.CHOOSE, alice.view.state)
+        discord.forgeKey(BOB, listOf(ALICE, CAROL), replaces = replace(other))
+        discord.pass()
+        assertNotEquals(GroupState.CHOOSE, alice.view.state)
+    }
+
+    @Test
+    fun `the phone that somebody replaced doesn't come back with the DM`() {
+        for (isNew in listOf(true, false)) {
+            val group = createTestGroup(ALICE, BOB)
+            val discord = group.discord
+            val (alice, old) = group.devices
+            discord.connect(alice, old)
+            discord.startGroup(alice)
+            discord.say(old)
+            old.isOnline = false
+            val phone = discord.addDevice(BOB, "new phone")
+            discord.connect(phone)
+            discord.askToJoin(phone)
+            discord.letIn(alice, BOB)
+            discord.pass()
+            discord.say(phone)
+
+            discord.pass(ROTATE_AFTER_MS)
+            discord.connect(old)
+            discord.say(old, discord.getDm(ALICE, BOB), "x")
+            discord.pass()
+            assertEquals("MISSING", discord.see(old, GROUP, discord.say(alice)))
+            val offer = alice.getOffer(BOB)
+            assertTrue(offer is Offer.Previous)
+
+            val answer = if (isNew) alice.engine.decline(GROUP, offer, BOB) else alice.engine.accept(GROUP, offer!!, BOB)
+            discord.await(answer, 90_000)
+            val message = discord.say(alice)
+            discord.pass()
+            assertEquals(if (isNew) "secret" else "MISSING", discord.see(phone, GROUP, message))
+            assertEquals(if (isNew) "MISSING" else "secret", discord.see(old, GROUP, message))
+            assertFalse(alice.hasWarning)
+        }
+    }
+
+    @Test
     fun `people who don't exist can't push out who was removed`() {
         val group = createTestGroup(ALICE, BOB, CAROL)
         val discord = group.discord

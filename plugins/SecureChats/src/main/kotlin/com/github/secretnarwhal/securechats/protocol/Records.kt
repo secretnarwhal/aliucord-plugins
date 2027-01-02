@@ -164,6 +164,9 @@ enum class GroupState {
 
     /** The user is in, but not with this device */
     LOST,
+
+    /** The user is in, but one of the others may be what this chat became, so they have to stay in this one or go there */
+    CHOOSE,
 }
 
 /** Another secure chat in the group, see [Engine.askToJoin]. [memberIds]: who is in there, but only according to [makerId] */
@@ -175,11 +178,16 @@ class GroupView(
     val canAsk: Boolean,
     /** The user's wish to join is in the chat */
     val hasAsked: Boolean,
-    /** Whether the user follows a secure chat. Otherwise there are several or its start is missing, and the user has to choose one */
+    /**
+     * Whether it is clear which secure chat the user follows. Otherwise there are several or its start is missing, and the
+     * user has to choose one
+     */
     val hasChat: Boolean,
     /** Whether the user can start another one instead of joining, because they are in none or nobody answers */
     val canStart: Boolean,
     val others: List<OtherView>,
+    /** Who can read the chat that the user follows, whatever else they asked for */
+    val memberIds: List<Long>,
     val members: List<Member>,
 )
 

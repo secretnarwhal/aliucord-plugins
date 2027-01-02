@@ -103,6 +103,12 @@ data class OtherChat(
     val seen: List<String>,
     /** The message with this key. Missing if this device used that chat before */
     val message: RawMessage? = null,
+    /**
+     * It goes on from a key that this device never saw. So the chat that the user follows may have become this one:
+     * somebody who was removed could have deleted the key that let in its maker. Once the user is in, nothing may be sent
+     * before they decided
+     */
+    val isUndecided: Boolean = false,
 ) {
     val keyId get() = newest.keyId
     val epoch get() = newest.epoch
@@ -214,6 +220,8 @@ data class GroupChat(
     val join: Join? = null,
     /** Started by people who aren't in this one */
     val others: List<OtherChat> = emptyList(),
+    /** Makers of chats that the user already decided about, so nobody can keep on asking */
+    val decidedIds: List<Long> = emptyList(),
     /** There are keys, but it isn't clear which chat the others use. So none is followed before the user chose one */
     val isUnclear: Boolean = false,
     /** The user wants to start from the beginning with this key, whatever the others use */
@@ -251,8 +259,12 @@ private fun isTrusted(group: GroupChat, memberId: Long) =
 
 fun canFollow(group: GroupChat, memberId: Long) = isReader(group, memberId) && isTrusted(group, memberId)
 
+/** Whether the user has to decide first if this is still the right chat, see [OtherChat.isUndecided] */
+fun mustChoose(group: GroupChat) = group.others.any { it.isUndecided }
+
 /** Whether this device has the newest key and the user is in */
-fun isActive(group: GroupChat, userId: Long) = group.current != null && group.next == null && isReader(group, userId)
+fun isActive(group: GroupChat, userId: Long) =
+    group.current != null && group.next == null && isReader(group, userId) && !mustChoose(group)
 
 // GROUP_KEY and GROUP_SHARE
 
@@ -609,16 +621,23 @@ private fun getOut(before: OtherChat?, message: GroupKeyMessage, userIds: List<L
 }
 
 /** Somebody who is in one of the other chats goes on with that one, and everybody else starts an own one. Nobody uses more than one */
-private fun addChat(others: List<OtherChat>, message: GroupKeyMessage, context: KeyContext): List<OtherChat> {
+private fun addChat(
+    others: List<OtherChat>,
+    message: GroupKeyMessage,
+    context: KeyContext,
+    isUndecided: Boolean = false,
+): List<OtherChat> {
     val before = findOther(others, message)
+    val (replaced, kept) = others.partition { it === before || it.makerId == message.senderId }
     val chat = OtherChat(
         newest = toNext(message, context.time, context.now),
         makerId = message.senderId,
         out = getOut(before, message, context.userIds),
         seen = addId(before?.seen.orEmpty(), message.keyId).takeLast(MAX_KEYS_SINCE),
         message = context.message,
+        isUndecided = isUndecided || replaced.any { it.isUndecided },
     )
-    return (others.filter { it !== before && it.makerId != message.senderId } + chat).takeLast(MAX_MEMBERS)
+    return (kept + chat).takeLast(MAX_MEMBERS)
 }
 
 /** The user has this key from before, so a message with it can only be a repeated one */
@@ -648,7 +667,7 @@ fun handleGroupKey(before: GroupChat, message: GroupKeyMessage, opened: Opened?,
     val made = before.made.filter { it.keyId != keyId }
     val isMade = made.size < before.made.size
     val isRestart = before.restart == keyId
-    val group = if (isRestart) leaveChat(before, time) else before
+    val group = if (isRestart) leaveChat(stayInChat(before, before.others.map { it.keyId }), time) else before
     val list = getList(group)
     val newest = getNewest(group)
     val isCounted = when {
@@ -657,11 +676,14 @@ fun handleGroupKey(before: GroupChat, message: GroupKeyMessage, opened: Opened?,
         else -> keyId in context.start || group.linked?.keyId == keyId
     }
     if (!isCounted) {
+        val replaces = message.replaces
+        val isUndecided = list != null && !isZero(replaces) && senderId !in group.decidedIds &&
+            replaces !in group.seen && group.others.none { replaces in it.seen }
         // Somebody who is out can start another one, but not go on with this one
-        val isOther = isZero(message.replaces) || findOther(group.others, message) != null
+        val isOther = isUndecided || isZero(replaces) || findOther(group.others, message) != null
         val wasIn = list != null && senderId in list || senderId in group.out
         if (isMade || isReader(group, senderId) || !isOther && wasIn) return group.copy(made = made)
-        return group.copy(isSecure = true, isUnclear = list == null, others = addChat(group.others, message, context))
+        return group.copy(isSecure = true, isUnclear = list == null, others = addChat(group.others, message, context, isUndecided))
     }
 
     val other = if (list != null) null else findOther(group.others, message)
@@ -669,6 +691,8 @@ fun handleGroupKey(before: GroupChat, message: GroupKeyMessage, opened: Opened?,
     val seen = (addIds(group.seen, other?.seen) + keyId).takeLast(MAX_SEEN)
     // Those who were in already and ask again still wait for an answer
     val answered = message.allowedIds.filter { it !in out && (it in group.changes || !isReader(group, it)) }
+    // Somebody who is in both goes on with the other one here, so now they are the same
+    val others = group.others.filter { it !== other && !(isIn(it.allowedIds, it.out, senderId) && message.replaces in it.seen) }
     val counted = updateTrust(
         group.copy(
             asked = group.asked - answered,
@@ -676,7 +700,7 @@ fun handleGroupKey(before: GroupChat, message: GroupKeyMessage, opened: Opened?,
             made = made,
             out = out,
             changes = keepChanges(group, message),
-            others = group.others.filter { it !== other },
+            others = others,
         ),
     )
     if (opened?.isCurrent == true && (list == null || canFollow(group, senderId))) return useKey(counted, opened.session, time, context.now)
@@ -725,9 +749,18 @@ fun handleGroupShare(group: GroupChat, message: GroupKeyMessage, opened: Opened?
     return if (isKnown) addGroupKeys(group, listOf(toReadOnly(opened.session, context.time))) else group
 }
 
-/** The user decided to follow this chat instead. Its key may be usable right away, see [OtherChat.message] */
+/** The user saw these chats and stays in the one that they follow */
+fun stayInChat(group: GroupChat, keyIds: List<String>): GroupChat {
+    val decided = group.others.filter { it.isUndecided && it.keyId in keyIds }
+    return group.copy(
+        others = group.others.map { if (it in decided) it.copy(isUndecided = false) else it },
+        decidedIds = addIds(group.decidedIds, decided.map { it.makerId }).takeLast(MAX_OUT),
+    )
+}
+
+/** The user decided to follow this chat instead of all others. Its key may be usable right away, see [OtherChat.message] */
 fun chooseChat(group: GroupChat, chat: OtherChat, now: Long): GroupChat {
-    val left = leaveChat(group, now)
+    val left = leaveChat(stayInChat(group, group.others.map { it.keyId } - chat.keyId), now)
     return left.copy(
         isUnclear = false,
         next = chat.newest.copy(since = now, isLocked = false),
@@ -814,7 +847,8 @@ private fun isListClear(group: GroupChat): Boolean {
  */
 fun getAllowed(group: GroupChat, userId: Long, userIds: List<Long>, now: Long): List<Long>? {
     val next = group.next
-    if (!canFollow(group, userId) || group.current == null && (next != null || group.legacyIds == null)) return null
+    val hasNoKey = group.current == null && (next != null || group.legacyIds == null)
+    if (!canFollow(group, userId) || hasNoKey || mustChoose(group)) return null
     // Nobody is let in because of a list that could be made up, but it's better to wait for a copy than to undo that
     if (next != null && !isListClear(group) && now - next.since < COPY_WAIT_MS) return null
     return getList(group)?.filter { it in userIds && canFollow(group, it) }

@@ -6,6 +6,7 @@ import com.github.secretnarwhal.securechats.getChatName
 import com.github.secretnarwhal.securechats.getMyId
 import com.github.secretnarwhal.securechats.getUserName
 import com.github.secretnarwhal.securechats.protocol.ALSO_OLD
+import com.github.secretnarwhal.securechats.protocol.ChatText
 import com.github.secretnarwhal.securechats.protocol.Engine
 import com.github.secretnarwhal.securechats.protocol.Exchange
 import com.github.secretnarwhal.securechats.protocol.GroupAction
@@ -20,6 +21,7 @@ import com.github.secretnarwhal.securechats.protocol.Offer
 import com.github.secretnarwhal.securechats.protocol.Promise
 import com.github.secretnarwhal.securechats.protocol.Status
 import com.github.secretnarwhal.securechats.protocol.Tone
+import com.github.secretnarwhal.securechats.protocol.describeCurrent
 import com.github.secretnarwhal.securechats.protocol.describeGroup
 import com.github.secretnarwhal.securechats.protocol.describeMember
 import com.github.secretnarwhal.securechats.protocol.describeNoAnswer
@@ -106,7 +108,7 @@ class GroupMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> U
         }
         when (view.state) {
             GroupState.NONE -> if (chats.isDamaged(channelId)) showTurnOff()
-            GroupState.IN -> {
+            GroupState.IN, GroupState.CHOOSE -> {
                 space()
                 showTurnOff()
             }
@@ -116,7 +118,7 @@ class GroupMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> U
 
     private fun describeMyself(state: GroupState) = when (state) {
         GroupState.IN -> Status("Can read this chat", Tone.GOOD)
-        GroupState.NONE -> Status("Uses SecureChats", Tone.MUTED)
+        GroupState.NONE, GroupState.CHOOSE -> Status("Uses SecureChats", Tone.MUTED)
         else -> Status("Can't read new messages yet", Tone.MUTED)
     }
 
@@ -142,19 +144,23 @@ class GroupMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> U
         )
     }
 
-    /** The button is about the chat that is shown here, so it does nothing if that one changed in the meantime */
+    /** The buttons are about the chats that are shown here, so they do nothing if those changed in the meantime */
     private fun Views.showOthers(engine: Engine, view: GroupView) {
-        for (other in view.others) {
-            val text = describeOther(other, view, getMyId(), ::getUserName)
-            card {
-                title(text.title)
-                body(text.text)
-                if (text.warning != null) hint(text.warning)
-                val label = if (view.others.size > 1 || view.hasChat) "Ask to join this one" else "Ask to join"
-                val style = if (view.hasChat) ButtonStyle.SECONDARY else ButtonStyle.PRIMARY
-                action(label, style) { engine.askToJoin(channelId, other.id) }
-            }
+        val style = if (view.hasChat) ButtonStyle.SECONDARY else ButtonStyle.PRIMARY
+        if (view.state == GroupState.CHOOSE) {
+            val seenIds = view.others.map { it.id }
+            showChat(describeCurrent(view, getMyId(), ::getUserName), style) { engine.stay(channelId, seenIds) }
         }
+        for (other in view.others) {
+            showChat(describeOther(other, view, getMyId(), ::getUserName), style) { engine.askToJoin(channelId, other.id) }
+        }
+    }
+
+    private fun Views.showChat(text: ChatText, style: ButtonStyle, onChoose: () -> Promise<*>) = card {
+        title(text.title)
+        body(text.text)
+        if (text.warning != null) hint(text.warning)
+        action(text.button, style, onChoose)
     }
 
     private fun Views.showNoAnswer(engine: Engine, view: GroupView) {

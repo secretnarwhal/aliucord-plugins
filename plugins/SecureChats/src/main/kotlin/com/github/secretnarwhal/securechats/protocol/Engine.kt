@@ -270,14 +270,21 @@ class Engine(
     private fun getDmKeyId(memberId: Long) = getDm(memberId)?.let { records[it]?.dm?.session?.keyId }
 
     /**
-     * Once the 1:1 chat has another key than the one that the user replaced here, it counts again.
-     * Whoever had the replacing one may not have the next group key
+     * Once the 1:1 chat starts from the beginning, it counts again instead of the key that replaced it here. Whoever had that
+     * one may not have the next group key. If whoever has the replaced key only goes on with it, the user has to decide who
+     * of the two is real
      */
     private fun endReplaced(channelId: Long, memberId: Long): Boolean {
-        val replacesDm = getPair(channelId, memberId).replacesDm
-        val keyId = getDmKeyId(memberId)
-        if (replacesDm == null || keyId == null || replacesDm == keyId) return false
-        changePair(channelId, memberId) { copy(replacesDm = null) }
+        val pair = getPair(channelId, memberId)
+        val dm = pair.dm
+        val session = getDm(memberId)?.let { records[it]?.dm?.session }
+        if (pair.replacesDm == null || session == null || pair.replacesDm == session.keyId || dm.offer != null) return false
+        if (isFresh(session.base) || getLockKey(dm) == null) {
+            changePair(channelId, memberId) { copy(replacesDm = null) }
+        } else {
+            changePair(channelId, memberId) { copy(replacesDm = session.keyId, dm = dm.copy(offer = Offer.Previous(session))) }
+            onPairEvents(channelId, memberId, true, listOf(Event.WARNING))
+        }
         changeGroup(channelId) { copy(isStale = true) }
         return true
     }
@@ -393,7 +400,9 @@ class Engine(
         val handled = if (isShare) handleGroupShare(group, message, opened, context) else handleGroupKey(group, message, opened, context)
         val next = if (handled !== group || isShare) updateLacking(handled, message, isShare && !isChosen) else group
         if (next === group) return
+        val wasClear = getGroupState(channelId) != GroupState.CHOOSE
         changeGroup(channelId) { next }
+        if (wasClear && getGroupState(channelId) == GroupState.CHOOSE) platform.onEvent(channelId, Event.WARNING, senderId)
 
         // Discord can repeat older messages, so this is only about a key that counts from now on
         val isNews = (next.next?.keyId ?: next.current?.keyId) == keyId && (isShare || keyId !in group.seen)
@@ -489,8 +498,8 @@ class Engine(
         changeGroup(channelId) {
             copy(
                 seenJoins = (seenJoins + join.hash).takeLast(MAX_TRACKED * 2),
-                // They gave up the one that they started
-                others = others.filter { it.makerId != senderId },
+                // They gave up the one that they started, but the user still has to know about it
+                others = others.filter { it.makerId != senderId || it.isUndecided },
             )
         }
         val hasKey = hasJoinKey(join, channelId, senderId, userId, getSharedKeys(channelId, senderId))
@@ -1244,6 +1253,7 @@ class Engine(
         check(userIds != null) { "This chat isn't loaded" }
         return syncDms(userIds).then {
             val group = getGroup(channelId)
+            if (getGroupState(channelId) == GroupState.CHOOSE) return@then promises.resolved(SendKey.Blocked)
             val allowed = getNewList(channelId, userIds)
             if (allowed == null) {
                 val isIn = if (getList(group) != null) isReader(group, userId) else group.linked != null
@@ -1486,6 +1496,7 @@ class Engine(
             getList(group) == null ->
                 if (group.linked != null) GroupState.NO_COPY else if (group.isUnclear) GroupState.OUT else GroupState.LOST
             !isReader(group, userId) -> if (group.current != null) GroupState.REMOVED else GroupState.OUT
+            mustChoose(group) -> GroupState.CHOOSE
             next == null -> GroupState.IN
             else -> if (canWait || !isStuck(channelId)) GroupState.NO_COPY else GroupState.LOST
         }
@@ -1517,21 +1528,25 @@ class Engine(
 
         // Nobody else is in the one that the user only started
         fun isLeft(chat: OtherChat) = chat.allowedIds.size == 1 && group.keys.any { it.keyId == chat.keyId }
+        if (getGroupState(channelId) == GroupState.CHOOSE) return group.others.filter { it.isUndecided }
         return group.others.filter { it.makerId in userIds && !isReader(group, it.makerId) && !isLeft(it) }
     }
 
     fun getGroupView(channelId: Long): GroupView {
         val group = getGroup(channelId)
         val userIds = getOtherIds(channelId)
+        val list = getList(group)
+        val state = getGroupState(channelId)
+
+        fun inGroup(ids: List<Long>) = ids.filter { it == userId || it in userIds }
         return GroupView(
-            state = getGroupState(channelId),
+            state = state,
             canAsk = canAsk(channelId),
             hasAsked = group.join?.pending.orEmpty().isNotEmpty(),
-            hasChat = getList(group) != null,
+            hasChat = list != null && state != GroupState.CHOOSE,
             canStart = canStart(channelId),
-            others = getOthers(channelId).map { chat ->
-                OtherView(chat.keyId, chat.makerId, chat.allowedIds.filter { it == userId || it in userIds })
-            },
+            others = getOthers(channelId).map { OtherView(it.keyId, it.makerId, inGroup(it.allowedIds)) },
+            memberIds = inGroup(list.orEmpty()),
             members = userIds.map { id ->
                 val key = getMemberKey(channelId, id)
                 Member(
@@ -1558,7 +1573,8 @@ class Engine(
             val change = group.changes[id]
             asked != null && !asked.isIgnored && !(change != null && change.keyId == null)
         }
-        val hasWarning = group.isSecure && userIds.any { getExchange(channelId, it)?.dm?.offer != null }
+        val hasWarning = getGroupState(channelId) == GroupState.CHOOSE ||
+            group.isSecure && userIds.any { getExchange(channelId, it)?.dm?.offer != null }
         return Attention(if (isActive(group, userId)) waiting else 0, hasWarning)
     }
 
@@ -1993,7 +2009,13 @@ class Engine(
 
     /** [memberId] is for the keys that are only for this group, see [Member.exchange] */
     fun accept(channelId: Long, offer: Offer, memberId: Long? = null) =
-        decide(channelId, memberId) { state, chat -> accept(state, chat, offer, now(), random) }
+        decide(channelId, memberId) { state, chat ->
+            // The 1:1 chat is the real one, so it counts here again
+            if (memberId != null && offer is Offer.Previous && state.offer === offer) {
+                changePair(channelId, memberId) { copy(replacesDm = null) }
+            }
+            accept(state, chat, offer, now(), random)
+        }
 
     /** [offer] is what the user saw, if there was one */
     fun decline(channelId: Long, offer: Offer?, memberId: Long? = null) =
@@ -2032,6 +2054,14 @@ class Engine(
                 if (getGroup(channelId).current == null) makeJoin(channelId, true)
                 save(channelId).then { flush(channelId) }.then { ask(channelId) }
             }
+        }
+    }
+
+    /** The answer to [GroupState.CHOOSE]. [otherIds] are the chats that the user saw then */
+    fun stay(channelId: Long, otherIds: List<String>): Promise<Unit> = promises.start {
+        enqueue(channelId) {
+            changeGroup(channelId) { stayInChat(this, otherIds) }
+            save(channelId)
         }
     }
 

@@ -453,7 +453,13 @@ fun decline(state: DmState): DmState {
     val offer = state.offer
     // The new one is right, so whoever uses the key from before is somebody else
     if (offer is Offer.Previous) {
-        return state.copy(offer = null, session = null, isVerified = false, history = addDeclined(state.history, offer.session))
+        val isCurrent = state.session?.keyId == offer.session.keyId
+        return state.copy(
+            offer = null,
+            session = if (isCurrent) null else state.session,
+            isVerified = state.isVerified && !isCurrent,
+            history = addDeclined(state.history, offer.session),
+        )
     }
     val replies = declineReplies(state.replies)
     val pending = if (isStarting(state)) null else state.pending

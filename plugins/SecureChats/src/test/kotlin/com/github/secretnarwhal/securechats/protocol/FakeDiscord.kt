@@ -57,6 +57,8 @@ interface Device {
 
     fun askToJoin(otherId: String? = null)
 
+    fun stay(otherIds: List<String>)
+
     /** Accepts the changed keys of these people in the group, except for those that an attacker made */
     fun answerOffers(memberIds: List<Long>, isFake: (Offer) -> Boolean = { false })
 }
@@ -358,6 +360,10 @@ class KotlinDevice(val discord: FakeDiscord, override val userId: Long, name: St
 
     override fun askToJoin(otherId: String?) {
         engine.askToJoin(GROUP, otherId)
+    }
+
+    override fun stay(otherIds: List<String>) {
+        engine.stay(GROUP, otherIds)
     }
 
     override fun answerOffers(memberIds: List<Long>, isFake: (Offer) -> Boolean) {

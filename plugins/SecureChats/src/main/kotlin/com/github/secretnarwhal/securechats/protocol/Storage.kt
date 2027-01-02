@@ -300,7 +300,9 @@ internal class Writer {
             out(it.out)
             texts(it.seen)
             optional(it.message) { message -> message(message) }
+            boolean(it.isUndecided)
         }
+        ids(group.decidedIds)
         boolean(group.isUnclear)
         optional(group.restart) { text(it) }
         optional(group.legacyIds) { ids(it) }
@@ -524,6 +526,7 @@ private class StorageReader(bytes: ByteArray, private val userId: Long) {
         out = out(),
         seen = texts(),
         message = optional { message() },
+        isUndecided = boolean(),
     )
 
     fun group() = GroupChat(
@@ -547,6 +550,7 @@ private class StorageReader(bytes: ByteArray, private val userId: Long) {
         withPlugin = ids(),
         join = optional { join() },
         others = list { otherChat() },
+        decidedIds = ids(),
         isUnclear = boolean(),
         restart = optional { text() },
         legacyIds = optional { ids() },

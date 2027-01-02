@@ -26,7 +26,10 @@ class RandomGroupsTest {
     }
 
     @Test
-    fun `random groups`() = repeat { seed -> if (RandomGroups(seed).run() == null) "lost" else "fine" }
+    fun `random groups`() = repeat { seed ->
+        val groups = RandomGroups(seed)
+        if (groups.run() == null) "lost" else if (groups.wasAsked) "asked" else "fine"
+    }
 
     @Test
     fun `random groups with an outsider and a removed member`() = repeat { RandomAttack(it, false).run() }
@@ -50,7 +53,10 @@ private class RandomAttack(seed: Int, private val hasDiscord: Boolean) {
 
     private val fakeKeys = HashSet<String>()
 
-    /** Somebody joined a chat that the attacker made. Only possible for people who just asked to be let in, and only if Discord helps */
+    /**
+     * Somebody joined a chat that the attacker made. That is only possible for people whose wish to join is still open, which
+     * can be 30 days old, and only if Discord helps
+     */
     private var isFooled = false
     private var wasImpossible = false
 
@@ -69,20 +75,36 @@ private class RandomAttack(seed: Int, private val hasDiscord: Boolean) {
     private val earlier = HashSet<String>()
     private val secrets = ArrayList<RawMessage>()
 
+    private val truth = Truth(fakeKeys, fakeWishes, ::isFakeOffer, ::isOut)
+
+    private fun isOut(id: Long) = id == ERIN || wasCaptured && id == DAVE
+
+    private fun isFakeOffer(offer: Offer) = when (offer) {
+        is Offer.WithSession -> offer.session.keyId in locks
+        is Offer.New -> offer.hash in fakeWishes
+        is Offer.Old -> offer.hash in fakeWishes
+        is Offer.Unlinked -> false
+    }
+
     private fun <T> pick(list: List<T>) = if (list.isEmpty()) null else list[next(list.size)]
 
     private fun flip() = next(2) != 0
 
     private fun findGroup(device: KotlinDevice) = device.engine.getRecord(GROUP)?.group
 
+    /** Nothing is sent before the user chose a chat or got the newest key */
+    private fun isInFake(group: GroupChat?) =
+        group != null && group.next == null && group.current?.keyId in fakeKeys && !mustChoose(group)
+
     private fun watch(device: KotlinDevice) {
         var before: GroupChat? = null
         device.onSave = { chat ->
             val group = chat.group
-            val keyId = group?.current?.keyId
-            if (keyId != null && keyId in fakeKeys && before?.current?.keyId != keyId) {
+            if (group != null && isInFake(group) && !isInFake(before)) {
                 isFooled = true
-                if (!hasDiscord || before?.join == null || before?.current != null) wasImpossible = true
+                val wasAsking = before?.join != null && before?.current == null
+                // They stay there if Discord hides the real one. But they know about Dave then, and remove him as soon as they can
+                if (!hasDiscord || !wasAsking && group.decidedIds.isEmpty()) wasImpossible = true
             }
             if (group != null) before = group
         }
@@ -126,8 +148,12 @@ private class RandomAttack(seed: Int, private val hasDiscord: Boolean) {
         }
     }
 
-    private fun say(device: Device): kotlin.Pair<RawMessage?, String> {
-        val isSecret = device in dropped
+    private fun say(device: Device, isHarmless: Boolean = false): kotlin.Pair<RawMessage?, String> {
+        val hasDecided = findGroup(device as KotlinDevice)?.decidedIds.orEmpty().isNotEmpty()
+        // Somebody who had to choose asked the others, and knows who shouldn't be on the list
+        val isCareful = isHarmless || hasDecided && truth.hasOut(device)
+        // Without the help of Discord, everybody knows that Dave is out as soon as they are online
+        val isSecret = if (hasDiscord) device in dropped && !isCareful else wasCaptured
         val result = discord.trySay(device, GROUP, "x")
         if (isSecret) assertNotEquals("Sent without a key", PLAIN_RESULT, result.second)
         if (isSecret) result.first?.let { secrets.add(it) }
@@ -143,9 +169,9 @@ private class RandomAttack(seed: Int, private val hasDiscord: Boolean) {
         }
     }
 
-    private fun capture() {
+    private fun capture(removerId: Long? = null) {
         val removers = friends.filter { it.isOnline && it.getGroupInfo().states[DAVE] == MemberState.IN }
-        val remover = removers.find { DAVE in it.group.changes } ?: pick(removers) ?: return
+        val remover = removers.find { DAVE in it.group.changes } ?: removers.find { it.userId == removerId } ?: pick(removers) ?: return
         // Nobody else may have let him in just now
         if (friends.any { it !== remover && findGroup(it)?.changes?.containsKey(DAVE) == true }) return
         for (device in friends) {
@@ -193,7 +219,7 @@ private class RandomAttack(seed: Int, private val hasDiscord: Boolean) {
             id -> pick(withDave[sender].orEmpty())
             else -> null
         }
-        when (next(8)) {
+        when (next(9)) {
             0, 1 -> {
                 val others = people - sender
                 val allowedIds = others.filter { next(3) != 0 }
@@ -214,7 +240,13 @@ private class RandomAttack(seed: Int, private val hasDiscord: Boolean) {
             }
             3 -> {
                 val old = pick(log.filter { isHidden(it.text) }) ?: return
-                send(if (hasDiscord && flip()) old.senderId else sender, old.text)
+                val senderId = if (hasDiscord && flip()) old.senderId else sender
+                val message = parse(old.text)!!
+                // With another sender it is another key, if it is one at all
+                if (message.type == Type.GROUP_KEY && senderId != old.senderId) {
+                    runCatching { fakeKeys.add(readGroupKey(message.bytes, message.type, GROUP, senderId).keyId) }
+                }
+                send(senderId, old.text)
             }
             4 -> {
                 val joins = log.filter { parse(it.text)?.type == Type.JOIN }
@@ -237,6 +269,12 @@ private class RandomAttack(seed: Int, private val hasDiscord: Boolean) {
                 val pending = createInit(Chat(GROUP, sender, victim.userId), null, random)
                 send(sender, createPair(sender, victim.userId, pending.init, pick(listOf(null) + groupKeys.values)))
             }
+            7 -> {
+                // Maybe the key that let somebody in
+                val keys = listOf(Type.GROUP_KEY, Type.GROUP_SHARE)
+                val own = pick(log.filter { it.senderId == DAVE && it.movedIds == null && parse(it.text)?.type in keys }) ?: return
+                if (flip()) discord.edit(GROUP, own, "x") else discord.remove(GROUP, own.id)
+            }
             else -> {
                 if (!hasDiscord) {
                     val keyId = newest?.keyId ?: used?.keyId ?: return
@@ -252,6 +290,15 @@ private class RandomAttack(seed: Int, private val hasDiscord: Boolean) {
         }
     }
 
+    private fun letInByDave() {
+        val asking = dave.view.members.find { it.id != ERIN && isAsking(it.state) } ?: return
+        if (!flip()) return
+        dave.letIn(asking.id, next(2) == 0)
+        discord.pass(5000)
+        // Then they may remove him before the others are back
+        if (flip()) capture(asking.id)
+    }
+
     private fun act(device: KotlinDevice, other: KotlinDevice, wasOnline: Boolean) {
         when (next(8)) {
             0 -> {
@@ -264,7 +311,10 @@ private class RandomAttack(seed: Int, private val hasDiscord: Boolean) {
                 val member = device.view.members.find { it.id == other.userId }
                 if (wasOnline && isAsking(member?.state) && member?.wish !in fakeWishes) device.letIn(other.userId, next(2) == 0, member?.wish)
             }
-            5 -> if (wasOnline && device.view.state in listOf(GroupState.REMOVED, GroupState.LOST)) device.askToJoin()
+            5 -> if (wasOnline) {
+                if (device.view.state == GroupState.CHOOSE) truth.choose(device)
+                if (device.view.state in listOf(GroupState.REMOVED, GroupState.LOST)) device.askToJoin()
+            }
             else -> if (wasOnline) say(device)
         }
     }
@@ -278,6 +328,7 @@ private class RandomAttack(seed: Int, private val hasDiscord: Boolean) {
             val device = pick(friends)!!
             val other = pick(if (wasCaptured || !dave.isOnline) friends else friends + dave)!!
             val wasOnline = device.isOnline
+            if (!wasCaptured && dave.isOnline) letInByDave()
             if (wasCaptured) attack() else if (i % 4 == 0) capture()
             act(device, other, wasOnline)
             discord.pass(next(3000).toLong())
@@ -289,15 +340,7 @@ private class RandomAttack(seed: Int, private val hasDiscord: Boolean) {
             device.isOnline = true
             device.hides = { false }
         }
-        val fakes = Fakes(fakeKeys, fakeWishes) { offer ->
-            when (offer) {
-                is Offer.WithSession -> offer.session.keyId in locks
-                is Offer.New -> offer.hash in fakeWishes
-                is Offer.Old -> offer.hash in fakeWishes
-                is Offer.Unlinked -> false
-            }
-        }
-        val settling = Settling(discord, friends, ::say, fakes)
+        val settling = Settling(discord, friends, truth, ::say)
         settling.run()
         check()
         if (settling.isLost()) return "lost"

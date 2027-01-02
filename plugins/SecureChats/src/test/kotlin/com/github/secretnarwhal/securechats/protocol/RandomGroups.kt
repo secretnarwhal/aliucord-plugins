@@ -15,11 +15,39 @@ fun createNext(seed: String): (Int) -> Int {
     return { max -> ((random(2)[0].toInt() and 0xff) * 256 + (random(2)[1].toInt() and 0xff)) % max }
 }
 
-/** What an attacker made. The user finds out about it when they ask the other person */
-class Fakes(val keyIds: Set<String> = emptySet(), val wishes: Set<String> = emptySet(), val isOffer: (Offer) -> Boolean = { false })
+/** What the others say when the user asks them in another way: what an attacker made, and who was removed */
+class Truth(
+    private val fakeKeyIds: Set<String> = emptySet(),
+    private val fakeWishes: Set<String> = emptySet(),
+    val isFakeOffer: (Offer) -> Boolean = { false },
+    val isOut: (memberId: Long) -> Boolean = { false },
+) {
+    fun isFakeChat(chat: OtherView) = chat.id in fakeKeyIds || chat.memberIds.any(isOut)
+
+    fun isFakeWish(hash: String?) = hash != null && hash in fakeWishes
+
+    fun hasOut(device: Device) = device.getGroupInfo().view.memberIds.any(isOut)
+
+    fun removeOut(device: Device) {
+        for (id in device.getGroupInfo().view.memberIds) if (isOut(id)) device.removeMember(id)
+    }
+
+    fun choose(device: Device) {
+        val others = device.getGroupInfo().view.others
+        val real = others.find { !isFakeChat(it) }
+        if (real != null) return device.askToJoin(real.id)
+        device.stay(others.map { it.id })
+        removeOut(device)
+    }
+}
 
 /** What people do until everybody who should be in is in */
-class Settling(private val discord: FakeDiscord, private val friends: List<Device>, private val say: (Device) -> kotlin.Pair<RawMessage?, String>, private val fakes: Fakes = Fakes()) {
+class Settling(
+    private val discord: FakeDiscord,
+    private val friends: List<Device>,
+    private val truth: Truth = Truth(),
+    private val say: (device: Device, isHarmless: Boolean) -> kotlin.Pair<RawMessage?, String>,
+) {
     private val ids = friends.map { it.userId }
 
     fun run() {
@@ -39,17 +67,24 @@ class Settling(private val discord: FakeDiscord, private val friends: List<Devic
     }
 
     private fun visit(device: Device, round: Int) {
-        val problem = say(device).second
+        truth.removeOut(device)
+        discord.pass(5000)
+        // They can't remove anybody without the newest key. Until then they see who is on the list, and write nothing that matters
+        val problem = say(device, truth.hasOut(device)).second
         discord.pass(70_000)
         val view = device.getGroupInfo().view
         val isIn = view.state == GroupState.IN
-        val real = view.others.filter { it.id !in fakes.keyIds && it.makerId in ids }
+        val real = view.others.filter { !truth.isFakeChat(it) && it.makerId in ids }
         // Two groups of people that don't know each other's keys, so they have to agree on one
         val chosen = friends[round % friends.size]
         val other = real.find { it.makerId == chosen.userId } ?: if (isIn) null else real.firstOrNull()
-        if (other != null && device !== chosen) device.askToJoin(other.id) else if (view.canAsk) device.askToJoin()
+        when {
+            view.state == GroupState.CHOOSE -> truth.choose(device)
+            other != null && device !== chosen -> device.askToJoin(other.id)
+            view.canAsk -> device.askToJoin()
+        }
         discord.pass(5000)
-        val members = device.getGroupInfo().view.members.filter { it.id in ids && (it.wish == null || it.wish !in fakes.wishes) }
+        val members = device.getGroupInfo().view.members.filter { it.id in ids && !truth.isFakeWish(it.wish) }
         val member = members.find { isAsking(it.state) }
             ?: if (problem == "no-members") members.find { it.canLetIn && it.state == MemberState.PLUGIN } else null
         if (member != null && isIn) device.letIn(member.id, false)
@@ -59,7 +94,7 @@ class Settling(private val discord: FakeDiscord, private val friends: List<Devic
             ?: friends.find { friend -> members.any { it.id == friend.userId && it.state == MemberState.IN && !it.isConnected } }
         if ((round == 8 || round == 12) && member == null && isIn && outside != null) device.removeMember(outside.userId)
         discord.pass(70_000)
-        device.answerOffers(ids, fakes.isOffer)
+        device.answerOffers(ids, truth.isFakeOffer)
         discord.pass(5000)
     }
 
@@ -69,7 +104,7 @@ class Settling(private val discord: FakeDiscord, private val friends: List<Devic
     /** Everybody uses the same key. Returns how many messages were read */
     fun assertSame(): Int {
         val last = friends.map { device ->
-            val (message, problem) = say(device)
+            val (message, problem) = say(device, false)
             discord.pass(60_000)
             checkNotNull(message) { "${NAMES[device.userId]}: $problem" }
         }
@@ -95,9 +130,14 @@ class RandomGroups(seed: Int, addDevice: (FakeDiscord, Long, String) -> Device =
     private val spy = devices[4]
     private val sent = ArrayList<RawMessage>()
 
+    /** Somebody had to choose a chat, although nobody attacks */
+    var wasAsked = false
+        private set
+
     private fun isInGroup(device: Device) = device.userId in channel.userIds
 
     private fun check() {
+        wasAsked = wasAsked || friends.any { it.getGroupInfo().view.state == GroupState.CHOOSE }
         for (message in sent) {
             for (reader in devices) {
                 if (discord.see(reader, GROUP, message) != "x") continue
@@ -135,7 +175,7 @@ class RandomGroups(seed: Int, addDevice: (FakeDiscord, Long, String) -> Device =
         discord.setMembers(people)
         for (device in devices) device.isOnline = true
         spy.reconnect(false)
-        val settling = Settling(discord, friends, ::say)
+        val settling = Settling(discord, friends) { device, _ -> say(device) }
         settling.run()
         if (settling.isLost()) return null
         return settling.assertSame().also { check() }

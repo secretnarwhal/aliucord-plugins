@@ -101,7 +101,7 @@ fun describeMember(member: Member, groupState: GroupState, hasChat: Boolean = tr
             else -> NEEDS_PLUGIN
         }
         // Who can read depends on the chat that the user chooses
-        !hasChat && isPlugin -> Status("Has SecureChats", Tone.MUTED)
+        !hasChat && (isPlugin || isIn(member) || member.state == MemberState.LISTED) -> Status("Has SecureChats", Tone.MUTED)
         isIn && member.isUnsafe -> Status("Gets a new key first, because you unlinked a device", Tone.WAITING)
         isIn && member.isWaiting -> Status("Let in, waiting for them to come online", Tone.WAITING)
         isIn && !member.isConnected && groupState == GroupState.IN ->
@@ -176,6 +176,12 @@ fun describeGroup(view: GroupView): GroupStatus {
                 "If another device of yours can, link the two in the plugin's settings. Otherwise ask to be let in again.",
             )
         }
+        GroupState.CHOOSE -> GroupStatus(
+            "Which secure chat is the right one?",
+            "Somebody may have been removed from yours while you were away. If you aren't sure, ask your friends in another way " +
+                "first. Nothing is sent until you choose.",
+            Tone.WARNING,
+        )
         GroupState.OUT -> when {
             !view.hasChat && view.others.size > 1 -> GroupStatus(
                 "Which secure chat do you want to join?",
@@ -204,22 +210,39 @@ private fun describeReaders(view: GroupView): String {
     }
 }
 
+private fun listPeople(ids: List<Long>, userId: Long, getName: (Long) -> String): String {
+    val names = ids.map { if (it == userId) "you" else getName(it) }
+    return if (names.size > 1) "${names.dropLast(1).joinToString(", ")} and ${names.last()}" else names.firstOrNull().orEmpty()
+}
+
 /** [warning] is null if the user leaves nothing for it */
-class OtherText(val title: String, val text: String, val warning: String?)
+class ChatText(val title: String, val text: String, val warning: String?, val button: String)
+
+/** The one that the user is in, next to the others that it may have become */
+fun describeCurrent(view: GroupView, userId: Long, getName: (Long) -> String) = ChatText(
+    title = "Your secure chat so far",
+    text = "Who can read it: ${listPeople(view.memberIds, userId, getName)}.",
+    warning = null,
+    button = "Stay in this one",
+)
 
 /** Another secure chat in the group. Only the user can decide to join that one */
-fun describeOther(other: OtherView, view: GroupView, userId: Long, getName: (Long) -> String): OtherText {
-    val names = other.memberIds.map { if (it == userId) "you" else getName(it) }
-    val people = if (names.size > 1) "${names.dropLast(1).joinToString(", ")} and ${names.last()}" else names.firstOrNull().orEmpty()
+fun describeOther(other: OtherView, view: GroupView, userId: Long, getName: (Long) -> String): ChatText {
+    val people = listPeople(other.memberIds, userId, getName)
     val isOwn = other.makerId == userId
     val maker = getName(other.makerId)
-    return OtherText(
+    return ChatText(
         title = if (isOwn) "Yours, from another device" else "$maker's secure chat",
         text = if (isOwn) "Who can read it: $people." else "According to $maker, this is who can read it: $people.",
         warning = if (view.state == GroupState.IN) {
             "If you ask to join this one, you leave the one that you're in now."
         } else {
             null
+        },
+        button = when {
+            view.state == GroupState.CHOOSE -> "Switch to this one"
+            view.others.size > 1 || view.hasChat -> "Ask to join this one"
+            else -> "Ask to join"
         },
     )
 }
