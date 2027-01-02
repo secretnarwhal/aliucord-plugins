@@ -25,6 +25,8 @@ import com.discord.utilities.messagesend.MessageResult
 import com.discord.utilities.rest.RestAPI
 import com.discord.widgets.chat.MessageManager
 import com.discord.widgets.chat.input.MessageDraftsRepo
+import com.discord.widgets.chat.input.WidgetChatInput
+import com.discord.widgets.chat.input.autocomplete.InputAutocomplete
 import com.github.secretnarwhal.securechats.protocol.Parts
 import com.github.secretnarwhal.securechats.protocol.Promise
 import com.github.secretnarwhal.securechats.protocol.parse
@@ -37,7 +39,13 @@ import rx.Observable
 import java.lang.reflect.Method
 import java.util.Collections
 
+/** What the send button and the keyboard do */
+private const val PRESS_SEND = "com.discord.widgets.chat.input.WidgetChatInput\$configureSendListeners\$3"
+
 private const val FAILED = "Not sent: this couldn't be encrypted"
+private const val STILL_CHECKING = "The keys of this chat are still being checked. Your message is sent after that"
+private const val LEFT_CHAT = "Not sent: you left the chat before its keys were checked"
+private const val CHANGED_TEXT = "Not sent: the text changed before the keys of this chat were checked. Send it again"
 private const val UNANSWERED_PART = "Not sent completely: Discord didn't answer, so check what arrived"
 private const val FAILED_PART = "Not sent completely: tap the message that failed to send it again. This is for what comes after it"
 private const val REFUSED_PART = "Not sent completely: Discord refused a part of your message"
@@ -73,7 +81,7 @@ class Sending(
         val guards = tryAll(::guardTexts, ::guardFiles, ::guardEdits)
         isReady = tryAll(::encryptMessages, ::encryptEdits)
         val hasInput = tryAll(::checkInput)
-        tryAll(::keepRefused)
+        tryAll(::waitForKeys, ::keepRefused)
         chats.isBroken = !guards || !isReady || !hasInput
     }
 
@@ -401,7 +409,63 @@ class Sending(
         })
     }
 
-    // Keeps the message in the text box if it is clear already that it can't be sent
+    // Keeps the message in the text box until it can be sent
+
+    /** Chats where the text box waits for the keys. Only used on the main thread */
+    private val checking = HashSet<Long>()
+    private var isPressedAgain = false
+
+    /** Discord empties the text box as soon as it has the message, so that only happens once the keys are known */
+    private fun waitForKeys() {
+        val method = Class.forName(PRESS_SEND, false, MessageManager::class.java.classLoader)
+            .getDeclaredMethod("invoke", List::class.java, Function1::class.java)
+        val getInput = method.declaringClass.getDeclaredField("this$0").apply { isAccessible = true }
+        patcher.last(method) { param ->
+            if (!isPressedAgain && mustWait(getInput.get(param.thisObject) as WidgetChatInput)) param.result = null
+        }
+    }
+
+    private fun mustWait(input: WidgetChatInput): Boolean {
+        val channelId = StoreStream.getChannelsSelected().id
+        if (channelId in checking) {
+            Utils.showToast(STILL_CHECKING)
+            return true
+        }
+        // Commands do more than sending a text
+        val autocomplete = WidgetChatInput.`access$getAutocomplete$p`(input)
+        if (autocomplete != null && InputAutocomplete.`getApplicationCommandData$default`(autocomplete, null, 1, null) != null) return false
+        val text = getText(input)
+        val checked = chats.check(channelId) ?: return false
+        checking.add(channelId)
+        val finish = { error: Throwable? ->
+            Utils.mainThread.post {
+                checking.remove(channelId)
+                try {
+                    if (error != null) throw error
+                    pressAgain(input, channelId, text)
+                } catch (e: Throwable) {
+                    report(e)
+                }
+            }
+        }
+        checked.whenDone({ finish(null) }, { finish(it) })
+        return true
+    }
+
+    private fun getText(input: WidgetChatInput) = WidgetChatInput.`access$getChatInputEditTextHolder$p`(input)?.text
+
+    private fun pressAgain(input: WidgetChatInput, channelId: Long, text: String?) {
+        if (!input.isAdded || input.view == null || StoreStream.getChannelsSelected().id != channelId) throw RefusedException(LEFT_CHAT)
+        if (getText(input) != text) throw RefusedException(CHANGED_TEXT)
+        val box = WidgetChatInput.`access$getFlexInputFragment$p`(input)
+        // It may have something new to wait for, but the box isn't kept any longer
+        isPressedAgain = true
+        try {
+            WidgetChatInput.`access$getFlexInputViewModel$p`(input).onSendButtonClicked(box.o)
+        } finally {
+            isPressedAgain = false
+        }
+    }
 
     private fun checkInput() {
         val send = MessageManager::class.java.getDeclaredMethod(

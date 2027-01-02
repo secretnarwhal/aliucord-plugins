@@ -81,9 +81,11 @@ class Engine(
     saved: Map<Long, ChatRecord>,
 ) {
     private class Runtime(var queue: Promise<Unit>) {
-        var isSynced = false
-        var isScheduled = false
-        var isSyncing = false
+        @Volatile var isSynced = false
+
+        @Volatile var isScheduled = false
+
+        @Volatile var isSyncing = false
         var isChecking = false
 
         /** How often loading or posting failed since it last worked */
@@ -107,7 +109,8 @@ class Engine(
 
         /** Looks for a secure chat even if the last messages have nothing of one */
         var isSearching = false
-        var isSearched = false
+
+        @Volatile var isSearched = false
 
         /** The keys of the only secure chat in a group that is seen for the first time, see [findChat] */
         var start: List<String>? = null
@@ -133,7 +136,7 @@ class Engine(
 
     /** The last message of each chat that came while this was running */
     private val live = HashMap<Long, Long>()
-    private val runtimes = HashMap<Long, Runtime>()
+    private val runtimes: MutableMap<Long, Runtime> = ConcurrentHashMap()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     private val nonces = LinkedHashMap<String, Long>()
 
@@ -1621,6 +1624,15 @@ class Engine(
         val channel = platform.getChannel(channelId)
         if (channel?.isGroup != true) return SendKey.Blocked.takeIf { getSendKey(getState(channelId)) == it }
         return if (isSecure(channelId)) getGroupProblem(channelId, channel.userIds) else null
+    }
+
+    /** Whether [prepareSend] knows the key already, so that nobody has to wait for it */
+    fun isUpToDate(channelId: Long): Boolean {
+        val channel = platform.getChannel(channelId)
+        val runtime = runtimes[channelId]
+        if (channel == null || isStopped || runtime?.isScheduled == true || runtime?.isSyncing == true) return false
+        if (isSecure(channelId) || records.containsKey(channelId)) return runtime?.isSynced == true
+        return !channel.isGroup || runtime?.isSearched == true
     }
 
     /** The key to send with. It makes sure that the chat is up to date, and starts a new exchange if it is time for one */

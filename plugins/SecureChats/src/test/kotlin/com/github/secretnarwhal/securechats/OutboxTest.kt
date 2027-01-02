@@ -287,6 +287,40 @@ class OutboxTest {
     }
 
     @Test
+    fun `sending only waits if the keys could be others`() {
+        val engine = alice.engine
+        fun checkUpdate(channelId: Long) {
+            assertFalse(engine.isUpToDate(channelId))
+            discord.await(engine.prepareSend(channelId), 30_000)
+            assertTrue(engine.isUpToDate(channelId))
+        }
+        // Nobody has to wait in a normal chat, but a group could have a secure chat already
+        assertTrue(engine.isUpToDate(dm))
+        checkUpdate(GROUP)
+        assertFalse(engine.isUpToDate(12345))
+
+        discord.connect(alice, bob)
+        discord.startGroup(alice)
+        discord.pass()
+        for (channelId in listOf(dm, GROUP)) assertTrue(engine.isUpToDate(channelId))
+        engine.onReconnected()
+        discord.pass(0)
+        for (channelId in listOf(dm, GROUP)) checkUpdate(channelId)
+        engine.stop()
+        assertFalse(engine.isUpToDate(dm))
+    }
+
+    @Test
+    fun `it says whether the check or loading the keys failed`() {
+        discord.connect(alice, bob)
+        val outbox = createOutbox(alice)
+        alice.engine.onReconnected()
+        alice.onFetch = { Promise<List<RawMessage>>(discord).apply { reject(Exception("Offline")) } }
+        assertEquals(NO_KEYS, refuse { outbox.prepareNow("text") })
+        assertEquals(UNKNOWN_CHAT, refuse { discord.await(outbox.prepare(Draft(GROUP, "text")), 30_000) })
+    }
+
+    @Test
     fun `a new phone says what to do, because waiting doesn't help there`() {
         discord.startGroup(alice, bob)
         bob.isOnline = false

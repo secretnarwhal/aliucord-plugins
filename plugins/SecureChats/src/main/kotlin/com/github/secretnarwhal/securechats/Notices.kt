@@ -7,6 +7,7 @@ import com.aliucord.entities.NotificationData
 import com.discord.stores.StoreStream
 import com.discord.utilities.icon.IconUtils
 import com.github.secretnarwhal.securechats.protocol.Event
+import com.github.secretnarwhal.securechats.protocol.UNREAD
 
 /** How long something stays that the user should decide about. The bubble on the button stays until then */
 private const val QUESTION_SECONDS = 15
@@ -21,7 +22,10 @@ class Notices(private val logger: Logger, private val openChat: (channelId: Long
         if (event == Event.FAILED) {
             return Utils.showToast("A message of the key exchange couldn't be sent. SecureChats tries again later", true)
         }
-        val notice = describe(event, getChatName(channelId), memberId) ?: return
+        show(channelId, describe(event, getChatName(channelId), memberId) ?: return, memberId)
+    }
+
+    private fun show(channelId: Long, notice: Notice, memberId: Long? = null) {
         Utils.mainThread.post {
             try {
                 val data = NotificationData()
@@ -37,6 +41,9 @@ class Notices(private val logger: Logger, private val openChat: (channelId: Long
             }
         }
     }
+
+    /** The user wrote in a secure chat that nobody else can read */
+    fun showUnread(channelId: Long) = show(channelId, Notice(getChatName(channelId), UNREAD, QUESTION_SECONDS))
 
     private fun describe(event: Event, name: String, memberId: Long?) = when (event) {
         Event.WARNING ->

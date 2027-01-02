@@ -38,6 +38,9 @@ private const val LOGIN_CHECKS = 10
 private const val LOGIN_DELAY_MS = 500L
 private const val MAX_APPROVED = 100
 
+/** The user waits for this, so it is shorter than what Discord's requests can take */
+private const val SEND_LIMIT_MS = 15_000L
+
 /** Others may have answered by then */
 private const val WANTS_IN_DELAY_MS = 5000L
 
@@ -82,6 +85,9 @@ class Chats(
     val promises = Promises(executor)
     val sender = Sender(promises, ::wait)
     private val notices = Notices(logger, openChat)
+
+    /** Groups where the user knows that somebody has another secure chat */
+    private val splitNotices = Collections.synchronizedSet(HashSet<Long>())
 
     @Volatile private var loaded: Loaded? = null
     private var loading: Promise<Loaded>? = null
@@ -293,13 +299,43 @@ class Chats(
         return current.outbox.getProblem(channelId, text, isEdit)
     }
 
-    fun prepare(draft: Draft): Promise<Outgoing> {
-        val ready = current?.let { Promise<Loaded>(executor).apply { resolve(it) } } ?: waitForKeys(LOGIN_CHECKS)
-        return ready.then { it.outbox.prepare(draft) }.map {
+    /**
+     * Resolves once it is known whether and how this chat is encrypted, and rejects if that takes too long. Returns null if
+     * it is known already. Then [getSendProblem] says whether something can be sent
+     */
+    fun check(channelId: Long): Promise<*>? {
+        val current = current
+        if (isPublic(channelId) || isOff(channelId)) return null
+        if (current != null && (current.isDamaged(channelId) || current.engine.getProblem(channelId) != null)) return null
+        if (current?.engine?.isUpToDate(channelId) == true) return null
+        return waitForKeys().then { if (isOff(channelId)) promises.done else withLimit(it, channelId, it.engine.prepareSend(channelId)) }
+    }
+
+    fun prepare(draft: Draft): Promise<Outgoing> = waitForKeys().then { loaded ->
+        withLimit(loaded, draft.channelId, loaded.outbox.prepare(draft)).map {
             if (it.key == null && passwords.decrypt(it.text) != null) approved.add(it.text)
+            if (it.key != null && draft.editedId == 0L) showUnread(loaded.engine, draft.channelId)
             it
         }
     }
+
+    private fun showUnread(engine: Engine, channelId: Long) {
+        if (channelId in splitNotices || !engine.getAttention(channelId).isSplit) return
+        splitNotices.add(channelId)
+        notices.showUnread(channelId)
+    }
+
+    private fun <T> withLimit(loaded: Loaded, channelId: Long, promise: Promise<T>): Promise<T> {
+        val result = promises.create<T>()
+        val fail = { error: Throwable ->
+            result.reject(error as? RefusedException ?: RefusedException(loaded.outbox.getLoadProblem(channelId), error))
+        }
+        promise.whenDone({ result.resolve(it) }, { fail(it) })
+        wait(SEND_LIMIT_MS).whenDone({ fail(IllegalStateException("The keys took too long")) }, { })
+        return result
+    }
+
+    private fun waitForKeys(): Promise<Loaded> = current?.let { promises.resolved(it) } ?: waitForKeys(LOGIN_CHECKS)
 
     /** Discord sends what was left over right after its start, and deletes it if that fails */
     private fun waitForKeys(checks: Int): Promise<Loaded> {

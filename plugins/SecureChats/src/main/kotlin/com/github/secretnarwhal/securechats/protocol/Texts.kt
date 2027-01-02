@@ -57,6 +57,10 @@ const val PLAIN = "Not encrypted"
 /** Somebody who knows the password could have written it */
 const val PASSWORD_ONLY = "Password only"
 
+/** Shown once when somebody writes in a group where nobody else is let in */
+const val UNREAD =
+    "Nobody else can read this yet, because somebody has another secure chat in this group. Open the secure chat to join it"
+
 fun getProblem(problem: Problem) = when (problem) {
     Problem.MISSING -> "This device doesn't have the key of this message"
     Problem.INVALID -> "This message couldn't be decrypted. It may have been changed or moved from another chat"
