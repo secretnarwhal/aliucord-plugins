@@ -1,9 +1,15 @@
-version = "1.2.0"
+version = "1.2.1"
 description = "End-to-end encrypted DMs and group DMs. The keys never leave your devices."
 
 aliucord {
     changelog.set(
         """
+        # 1.2.1
+        * Messages that are hidden in a phrase or emoji can be read. Update to see what people on desktop and Valenced send now
+        * Your text stays in the box if a message can't be sent
+        * Messages are sent in a group also if nobody else was let in yet. You can share them with people that you let in later
+        * If somebody has another secure chat in the same group, the button and the menu say so
+
         # 1.2.0
         * Start a secure chat in the group itself, without secure chats with its members first
         * People who install SecureChats later ask to join by themselves, and everybody who is in can let them in
