@@ -53,9 +53,7 @@ fun describeOffer(offer: Offer, dm: DmState, name: String): Warning {
 const val PHRASES_TITLE = "What others see"
 const val PHRASES_TEXT =
     "People without SecureChats see one of these phrases instead of your message. Others with SecureChats see your real message."
-const val PHRASES_OFF =
-    "Turn this off if somebody with an older version of SecureChats can't read your messages. Everybody else then sees a long " +
-        "text of random letters."
+const val PHRASES_OFF = "If this is off, everybody without SecureChats sees a long text of random letters."
 const val PHRASES_SHUFFLE = "Use a random one each time instead of going in order"
 const val PHRASE_PLACEHOLDER = "A phrase or an emoji"
 const val PHRASES_NOT_WORKING =
