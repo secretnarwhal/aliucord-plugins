@@ -2,8 +2,8 @@
 
 ## SecureChats
 
-End-to-end encrypted DMs and group DMs without a shared password. Compatible with the secure chats of the
-EncryptDMs plugin in [PrivateCord](https://github.com/secretnarwhal/PrivateCord). Needs Android 6 or newer.
+End-to-end encrypted DMs and group DMs without a shared password. Compatible with the SecureChats plugins in
+[PrivateCord](https://github.com/secretnarwhal/PrivateCord). Needs Android 6 or newer.
 
 ### Setup
 
