@@ -1710,7 +1710,7 @@ class Engine(
         return try {
             val sealed = readText(parsed.bytes)
             val keys = getKeys(channelId, sealed.keyId, time)
-            if (keys.isEmpty()) return ReadResult.Failed(Problem.MISSING, sealed.epoch)
+            if (keys.isEmpty()) return ReadResult.Failed(Problem.MISSING)
             for (found in keys) {
                 val result = tryDecrypt(parsed.bytes, found.key, Place(channelId, message.senderId), message.id) ?: continue
                 if (found.sharedBy != null) proven.add(found.key.secret)
@@ -1725,7 +1725,7 @@ class Engine(
                     sharedBy = found.sharedBy,
                 )
             }
-            ReadResult.Failed(Problem.INVALID, sealed.epoch)
+            ReadResult.Failed(Problem.INVALID)
         } catch (_: Exception) {
             ReadResult.Failed(Problem.INVALID)
         }
@@ -1748,8 +1748,8 @@ class Engine(
     /** [head] are the first bytes of the file. Returns null if it isn't of this version */
     fun openFile(channelId: Long, senderId: Long, head: ByteArray, time: Long): OpenedFile? {
         val header = readFileHeader(head) ?: return null
-        val found = getKeys(channelId, header.keyId, time).firstOrNull() ?: return OpenedFile(null, header.epoch, false, null)
-        return OpenedFile(startFile(found.key, Place(channelId, senderId)), header.epoch, found.isOutdated, found.sharedBy)
+        val found = getKeys(channelId, header.keyId, time).firstOrNull() ?: return OpenedFile(null, header.epoch, header.keyId, false, null)
+        return OpenedFile(startFile(found.key, Place(channelId, senderId)), header.epoch, header.keyId, found.isOutdated, found.sharedBy)
     }
 
     /** Whether the user compared codes with this person. Those of a group are about everybody in it */
@@ -1758,6 +1758,9 @@ class Engine(
     } else {
         records[channelId]?.dm?.isVerified == true
     }
+
+    /** Whether new messages are encrypted with this key. Groups verify people, whatever key they use */
+    fun isCurrentKey(channelId: Long, keyId: String) = isGroup(channelId) || records[channelId]?.dm?.session?.keyId == keyId
 
     /** Whether an unencrypted message of this time should have been encrypted */
     fun isUnexpectedlyPlain(channelId: Long, time: Long): Boolean {

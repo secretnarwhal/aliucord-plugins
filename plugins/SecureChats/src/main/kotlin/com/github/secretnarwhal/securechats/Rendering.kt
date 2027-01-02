@@ -32,6 +32,7 @@ import com.github.secretnarwhal.securechats.menu.ShieldIcon
 import com.github.secretnarwhal.securechats.menu.dp
 import com.github.secretnarwhal.securechats.previews.LinkPreviews
 import com.github.secretnarwhal.securechats.previews.createEmbed
+import com.github.secretnarwhal.securechats.protocol.DETAILS
 import com.github.secretnarwhal.securechats.protocol.joinLabels
 import com.lytefast.flexinput.R
 import de.robv.android.xposed.XC_MethodHook.MethodHookParam
@@ -39,7 +40,6 @@ import java.lang.reflect.Member
 
 private const val LABEL_SIZE = 0.75f
 private const val ICON_SIZE = 24
-private const val DETAILS = "Encryption details"
 private const val SUPPRESS_EMBEDS = 1L shl 2
 
 /** The parameter of Discord's setting for previews */

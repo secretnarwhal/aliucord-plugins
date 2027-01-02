@@ -87,22 +87,20 @@ enum class Problem { MISSING, INVALID, NEWER, HIDDEN }
 sealed class ReadResult {
     class Text(
         val text: String,
-        val time: Long,
-        val epoch: Long,
-        val keyId: String,
-        val isOutdated: Boolean,
-        val isWrongTime: Boolean,
-        val isCopy: Boolean,
-        /** See [GroupKey.sharedBy] */
-        val sharedBy: Long?,
-    ) : ReadResult()
+        override val time: Long,
+        override val epoch: Long,
+        override val keyId: String,
+        override val isOutdated: Boolean,
+        override val isWrongTime: Boolean,
+        override val isCopy: Boolean,
+        override val sharedBy: Long?,
+    ) : ReadResult(), Decrypted
 
-    /** [epoch] is null if it has no key */
-    class Failed(val problem: Problem, val epoch: Long? = null) : ReadResult()
+    class Failed(val problem: Problem) : ReadResult()
 }
 
 /** What is needed to decrypt a file. [key] is null if this device doesn't have it */
-class OpenedFile(val key: FileKey?, val epoch: Long, val isOutdated: Boolean, val sharedBy: Long?)
+class OpenedFile(val key: FileKey?, val epoch: Long, val keyId: String, val isOutdated: Boolean, val sharedBy: Long?)
 
 // What the menu of a group shows
 

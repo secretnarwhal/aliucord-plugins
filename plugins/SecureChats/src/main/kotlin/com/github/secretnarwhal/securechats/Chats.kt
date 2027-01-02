@@ -7,7 +7,11 @@ import com.aliucord.Utils
 import com.aliucord.api.SettingsAPI
 import com.discord.models.message.Message
 import com.github.secretnarwhal.securechats.protocol.Attention
+import com.github.secretnarwhal.securechats.protocol.Decrypted
 import com.github.secretnarwhal.securechats.protocol.Details
+import com.github.secretnarwhal.securechats.protocol.DetailsFile
+import com.github.secretnarwhal.securechats.protocol.DetailsInput
+import com.github.secretnarwhal.securechats.protocol.DetailsSender
 import com.github.secretnarwhal.securechats.protocol.Engine
 import com.github.secretnarwhal.securechats.protocol.Event
 import com.github.secretnarwhal.securechats.protocol.GroupState
@@ -18,14 +22,8 @@ import com.github.secretnarwhal.securechats.protocol.Promises
 import com.github.secretnarwhal.securechats.protocol.RawMessage
 import com.github.secretnarwhal.securechats.protocol.ReadResult
 import com.github.secretnarwhal.securechats.protocol.Sender
-import com.github.secretnarwhal.securechats.protocol.Status
-import com.github.secretnarwhal.securechats.protocol.describeEncrypted
-import com.github.secretnarwhal.securechats.protocol.describeFailed
-import com.github.secretnarwhal.securechats.protocol.describePassword
-import com.github.secretnarwhal.securechats.protocol.describePlain
-import com.github.secretnarwhal.securechats.protocol.describeSender
+import com.github.secretnarwhal.securechats.protocol.describeDetails
 import com.github.secretnarwhal.securechats.protocol.getLabel
-import com.github.secretnarwhal.securechats.protocol.getNotes
 import com.github.secretnarwhal.securechats.protocol.getProblem
 import com.github.secretnarwhal.securechats.protocol.needsAnswer
 import com.github.secretnarwhal.securechats.protocol.parse
@@ -34,6 +32,7 @@ import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.regex.Pattern
 
 private const val PREVIEW_EVERY_SITE = "previewEverySite"
 private const val MIN_ANDROID = Build.VERSION_CODES.M
@@ -43,6 +42,8 @@ private const val REPLY = 19
 /** How often it is checked whether somebody is logged in, when Discord sends something right after its start */
 private const val LOGIN_CHECKS = 10
 private const val LOGIN_DELAY_MS = 500L
+/** What EncryptDMs writes */
+private val PASSWORD_MESSAGE = Pattern.compile("[\\w+/=-]{38,}")
 private const val MAX_APPROVED = 100
 
 /** The user waits for this, so it is shorter than what Discord's requests can take */
@@ -380,16 +381,13 @@ class Chats(
     fun show(message: Message): Shown? {
         val engine = engine ?: return null
         return when (val result = read(engine, message)) {
-            is ReadResult.Text -> Shown(result.text, getLabel(getTextNotes(result)))
+            is ReadResult.Text -> Shown(result.text, getLabel(result))
             is ReadResult.Failed -> Shown(null, getProblem(result.problem))
             null -> if (engine.isUnexpectedlyPlain(message.channelId, getTime(message))) getPlainLabel(message)?.let { Shown(null, it) } else null
         }
     }
 
     private fun read(engine: Engine, message: Message) = engine.read(message.channelId, toRaw(message), getTime(message))
-
-    private fun getTextNotes(result: ReadResult.Text) =
-        getNotes(result.isOutdated, result.isWrongTime, result.isCopy, result.sharedBy, ::getUserName)
 
     /** Whether somebody could want to know how this message is encrypted */
     fun hasDetails(message: Message): Boolean {
@@ -398,22 +396,27 @@ class Chats(
         return isEncrypting(channelId) || isSecureText(message.content.orEmpty()) || message.attachments.orEmpty().any { isSealed(it) }
     }
 
-    /** About the text, not the files */
-    fun describe(message: Message): Details? {
+    fun describe(message: Message, files: List<DetailsFile>, openedFiles: List<Decrypted>): Details? {
+        val engine = engine ?: return null
+        val channelId = message.channelId
         val content = message.content.orEmpty()
-        val engine = engine
-        if (engine == null || content.isEmpty()) return null
-        return when (val result = read(engine, message)) {
-            is ReadResult.Text -> describeEncrypted(false, result.epoch, result.time, getTextNotes(result))
-            is ReadResult.Failed -> describeFailed(getProblem(result.problem), result.epoch)
-            null -> if (passwords.decrypt(content) == null) describePlain(false) else describePassword()
-        }
-    }
-
-    fun describeAuthor(message: Message): Status {
-        val userId = message.author?.id ?: 0
-        val name = if (userId == getMyId()) null else getUserName(userId)
-        return describeSender(name, engine?.isVerified(message.channelId, userId) == true)
+        val senderId = message.author?.id ?: 0
+        val result = read(engine, message)
+        val main = result as? ReadResult.Text ?: openedFiles.firstOrNull()
+        val channel = findChannel(channelId)
+        return describeDetails(
+            DetailsInput(
+                content,
+                result,
+                result == null && (PASSWORD_MESSAGE.matcher(content).matches() || passwords.decrypt(content) != null),
+                files,
+                openedFiles,
+                DetailsSender(getUserName(senderId), senderId == getMyId(), engine.isVerified(channelId, senderId)),
+                main != null && engine.isCurrentKey(channelId, main.keyId),
+                if (channel == null || isGroup(channel)) null else getChatName(channelId),
+                ::getUserName,
+            ),
+        )
     }
 
     /** Not by Discord itself, for example when somebody joins */

@@ -91,15 +91,15 @@ class SecureChats : Plugin() {
 
     private fun openChat(channelId: Long) = openSheet { SecureChatSheet(it.chats, logger, channelId) }
 
-    private fun openDetails(message: Message) = openSheet { DetailsSheet(it.chats, it.files, message) }
+    private fun openDetails(message: Message) = openSheet { running -> running.files.describe(message)?.let { DetailsSheet(it) } }
 
-    private fun openSheet(create: (Running) -> BottomSheet) {
+    private fun openSheet(create: (Running) -> BottomSheet?) {
         Utils.mainThread.post {
             val running = running ?: return@post
             val manager = Utils.appActivity.supportFragmentManager
             // There is no window while Discord is in the background
             if (manager.isStateSaved || manager.findFragmentByTag(SHEET) != null) return@post
-            create(running).show(manager, SHEET)
+            create(running)?.show(manager, SHEET)
         }
     }
 

@@ -1,66 +1,39 @@
 package com.github.secretnarwhal.securechats.menu
 
 import android.os.Bundle
-import android.text.format.Formatter
 import android.view.View
 import com.aliucord.Utils
 import com.aliucord.utils.DimenUtils
 import com.aliucord.widgets.BottomSheet
-import com.aliucord.wrappers.messages.AttachmentWrapper.Companion.filename
-import com.aliucord.wrappers.messages.AttachmentWrapper.Companion.size
-import com.discord.models.message.Message
-import com.github.secretnarwhal.securechats.Chats
-import com.github.secretnarwhal.securechats.Files
+import com.github.secretnarwhal.securechats.protocol.DETAILS
 import com.github.secretnarwhal.securechats.protocol.Details
 import com.github.secretnarwhal.securechats.protocol.Status
 import com.github.secretnarwhal.securechats.protocol.Tone
-import com.github.secretnarwhal.securechats.protocol.getPhrase
-import com.github.secretnarwhal.securechats.protocol.reveal
 
-private const val SEEN = "What Discord sees"
-
-/** How one message is encrypted. The [message] is the one that Discord has */
-class DetailsSheet(private val chats: Chats, private val files: Files, private val message: Message) : BottomSheet() {
+/** How one message is encrypted */
+class DetailsSheet(private val details: Details) : BottomSheet() {
     override fun onViewCreated(view: View, bundle: Bundle?) {
         super.onViewCreated(view, bundle)
         setPadding(DimenUtils.defaultPadding)
-        Views(requireContext(), linearLayout).show()
+        Views(requireContext(), linearLayout).showDetails(details)
     }
+}
 
-    private fun Views.show() {
-        val text = chats.describe(message)
-        val attachments = message.attachments.orEmpty().map { it to files.describe(it) }
-        title("Encryption details")
-        if (text != null) card { showText(text) }
-        for ((attachment, details) in attachments) card {
-            showDetails(details)
-            section(SEEN)
-            body("${attachment.filename}, ${Formatter.formatShortFileSize(context, attachment.size)}")
-        }
-        if (text?.isOpened == true || attachments.any { it.second.isOpened }) status(chats.describeAuthor(message))
-        hint("Discord always sees who wrote a message and when.")
-    }
+private fun Views.showDetails(details: Details) {
+    title(DETAILS)
+    summary(details.summary.title, details.summary.text, details.summary.tone, false)
+    for (note in details.notes) status(Status(note, Tone.WARNING))
+    for (row in details.rows) fact(row.label, row.value)
+    if (details.raw == null && details.files.isEmpty()) return
 
-    private fun Views.showText(details: Details) {
-        val content = message.content.orEmpty()
-        val phrase = getPhrase(content)
-        val raw = reveal(content)
-        showDetails(details)
-        section(SEEN)
-        if (phrase != null) {
-            body(phrase)
-            hint("The encrypted message is hidden in this text, as characters that nobody sees:")
-        }
-        raw(raw)
-        button("Copy raw message", ButtonStyle.SECONDARY) {
-            Utils.setClipboard("Raw message", raw)
+    section("What Discord sees")
+    if (details.phrase != null) body("“${details.phrase}”, with this hidden in it:")
+    if (details.raw != null) {
+        raw(details.raw)
+        button("Copy", ButtonStyle.SECONDARY) {
+            Utils.setClipboard("Message", details.raw)
             Utils.showToast("Copied")
         }
     }
-
-    private fun Views.showDetails(details: Details) {
-        status(details.status)
-        for (warning in details.warnings) status(Status(warning, Tone.WARNING))
-        for (fact in details.facts) body(fact)
-    }
+    for (file in details.files) fact(file.label, file.value)
 }
