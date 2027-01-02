@@ -25,7 +25,7 @@ Keys are stored encrypted with the Android Keystore. They are gone if Discord is
 
 - Names, times, reactions and stickers aren't encrypted.
 - Links only have previews from well-known sites, because the phone loads them itself and the site sees its IP address.
-  The settings can allow every site. Pictures from other sites are left out, like those of YouTube.
+  The settings can allow every site.
 - **Don't reply from notifications.** They show the encrypted text. The reply button is removed for secure chats, but it can
   come back when Android starts Discord without Aliucord, and then a reply is sent unencrypted.
 - Encrypted messages can't be found with the search.

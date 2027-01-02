@@ -11,9 +11,12 @@ private const val MAX_GIF_SIDE = 4096
 /** Who sent the link can't see who opens these, unlike a site of their own */
 private val KNOWN_SITES = listOf(
     "discordapp.com", "discordapp.net", "tenor.com", "giphy.com", "klipy.com", "imgur.com", "youtube.com", "youtu.be",
-    "x.com", "twitter.com", "fxtwitter.com", "fixupx.com", "vxtwitter.com", "fixvx.com", "twimg.com", "reddit.com", "redd.it",
+    "x.com", "twitter.com", "fxtwitter.com", "fixupx.com", "vxtwitter.com", "fixvx.com", "reddit.com", "redd.it",
     "tiktok.com", "instagram.com", "twitch.tv", "spotify.com", "steampowered.com", "steamcommunity.com", "github.com",
     "wikipedia.org", "bsky.app",
+    // Where they have their pictures
+    "twimg.com", "ytimg.com", "redditmedia.com", "redditstatic.com", "tiktokcdn.com", "cdninstagram.com", "jtvnw.net", "scdn.co",
+    "steamstatic.com", "githubassets.com", "githubusercontent.com", "wikimedia.org",
 )
 
 private val GIF_SITES = listOf("tenor.com", "giphy.com", "klipy.com")

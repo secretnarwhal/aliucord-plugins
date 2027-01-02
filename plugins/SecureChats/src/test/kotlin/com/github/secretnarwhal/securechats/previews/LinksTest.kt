@@ -16,8 +16,8 @@ class LinksTest {
     }
 
     @Test fun knowsSites() {
-        for (host in listOf("x.com", "media.tenor.com", "images-ext-1.discordapp.net", "WWW.YouTube.com")) assertTrue(host, isKnownSite(host))
-        for (host in listOf("netflix.com", "x.com.evil.org", "evilx.com", "com", "", "x.com.")) assertFalse(host, isKnownSite(host))
+        for (host in listOf("x.com", "media.tenor.com", "images-ext-1.discordapp.net", "WWW.YouTube.com", "i.ytimg.com")) assertTrue(host, isKnownSite(host))
+        for (host in listOf("netflix.com", "x.com.evil.org", "evilx.com", "evilytimg.com", "com", "", "x.com.")) assertFalse(host, isKnownSite(host))
     }
 
     @Test fun knowsGifs() {
