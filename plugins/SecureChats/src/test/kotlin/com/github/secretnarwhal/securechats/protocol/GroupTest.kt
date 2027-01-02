@@ -134,6 +134,7 @@ class GroupTest {
             discord.connect(carol)
             assertEquals(listOf("MISSING", "MISSING"), discord.seeAll(carol, first, second))
             assertEquals(GroupState.OUT, carol.view.state)
+            assertEquals(SendKey.NotLetIn, carol.engine.getProblem(GROUP))
             discord.letIn(bob, CAROL, withHistory)
             discord.pass()
 
@@ -464,6 +465,7 @@ class GroupTest {
         discord.connect(newCarol)
         // Her other device could still be in, so this one doesn't ask by itself
         assertEquals(GroupState.LOST, newCarol.view.state)
+        assertEquals(SendKey.NoCopy, newCarol.engine.getProblem(GROUP))
         assertEquals(0, alice.engine.getAttention(GROUP).count)
         discord.askToJoin(newCarol)
         assertEquals(MemberState.ASKS_AGAIN, alice.getMember(CAROL).state)

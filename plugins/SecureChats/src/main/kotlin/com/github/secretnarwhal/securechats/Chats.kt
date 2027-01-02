@@ -10,16 +10,13 @@ import com.github.secretnarwhal.securechats.protocol.Attention
 import com.github.secretnarwhal.securechats.protocol.Engine
 import com.github.secretnarwhal.securechats.protocol.Event
 import com.github.secretnarwhal.securechats.protocol.GroupState
-import com.github.secretnarwhal.securechats.protocol.MAX_TEXT_BYTES
 import com.github.secretnarwhal.securechats.protocol.PASSWORD_ONLY
 import com.github.secretnarwhal.securechats.protocol.PLAIN
 import com.github.secretnarwhal.securechats.protocol.Promise
 import com.github.secretnarwhal.securechats.protocol.RawMessage
 import com.github.secretnarwhal.securechats.protocol.ReadResult
-import com.github.secretnarwhal.securechats.protocol.SendKey
 import com.github.secretnarwhal.securechats.protocol.getLabel
 import com.github.secretnarwhal.securechats.protocol.getProblem
-import com.github.secretnarwhal.securechats.protocol.getSendKey
 import com.github.secretnarwhal.securechats.protocol.needsAnswer
 import com.github.secretnarwhal.securechats.protocol.parse
 import java.util.Collections
@@ -284,12 +281,7 @@ class Chats(
             load()
             return NO_KEYS
         }
-        if (!isEncrypting(channelId)) return null
-        if (isBroken) return UNSUPPORTED
-        if (current.isDamaged(channelId)) return DAMAGED
-        val dm = current.engine.getRecord(channelId)?.dm
-        if (dm != null && getSendKey(dm) == SendKey.Blocked) return BLOCKED
-        return if (getByteLength(text) > MAX_TEXT_BYTES) TOO_LONG else null
+        return current.outbox.getProblem(channelId, text)
     }
 
     fun prepare(draft: Draft): Promise<Outgoing> {

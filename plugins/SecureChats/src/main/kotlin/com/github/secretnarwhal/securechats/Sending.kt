@@ -234,8 +234,10 @@ class Sending(
 
     private fun refuse(channelId: Long, error: Throwable) {
         report(error)
-        if (error.message == BLOCKED || error.message == NOT_LET_IN) openChat(channelId)
+        if (needsMenu(error.message)) openChat(channelId)
     }
+
+    private fun needsMenu(problem: String?) = problem == BLOCKED || problem == NOT_LET_IN || problem == MUST_ASK
 
     /** The text box is empty already when this happens */
     private fun giveBack(channelId: Long, content: String) {
@@ -305,7 +307,7 @@ class Sending(
 
     private fun checkInput(channelId: Long, text: String) {
         val problem = chats.getSendProblem(channelId, text) ?: return
-        if (problem == BLOCKED) openChat(channelId)
+        if (needsMenu(problem)) openChat(channelId)
         throw RefusedException(problem)
     }
 }

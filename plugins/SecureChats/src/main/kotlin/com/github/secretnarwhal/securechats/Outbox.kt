@@ -1,6 +1,8 @@
 package com.github.secretnarwhal.securechats
 
 import com.github.secretnarwhal.securechats.protocol.Engine
+import com.github.secretnarwhal.securechats.protocol.GroupAction
+import com.github.secretnarwhal.securechats.protocol.GroupState
 import com.github.secretnarwhal.securechats.protocol.MAX_TEXT_BYTES
 import com.github.secretnarwhal.securechats.protocol.MessageKey
 import com.github.secretnarwhal.securechats.protocol.Promise
@@ -8,6 +10,7 @@ import com.github.secretnarwhal.securechats.protocol.Promises
 import com.github.secretnarwhal.securechats.protocol.RawMessage
 import com.github.secretnarwhal.securechats.protocol.ReadResult
 import com.github.secretnarwhal.securechats.protocol.SendKey
+import com.github.secretnarwhal.securechats.protocol.describeGroup
 import com.github.secretnarwhal.securechats.protocol.parse
 import java.util.concurrent.Executor
 
@@ -17,6 +20,7 @@ const val NO_KEYS = "Not sent: the keys of this chat couldn't be loaded. Try aga
 const val DAMAGED = "Not sent: the saved keys of this chat are damaged. Use /secure to start again"
 const val TOO_LONG = "Not sent: this is too long to encrypt. Split it into shorter messages"
 const val NOT_LET_IN = "Not sent: somebody in this group has to let you in first"
+const val MUST_ASK = "Not sent: this phone can't read this chat. Ask to be let in"
 const val NO_COPY = "Not sent: your phone doesn't have the newest key yet. It is asking the others, so try again in a minute"
 
 /** The message is the one for the user */
@@ -57,6 +61,21 @@ class Outbox(
     private val isDamaged: (channelId: Long) -> Boolean,
     private val canEncrypt: () -> Boolean,
 ) {
+    /** What is known already before [prepare], so that the message can stay in the text box */
+    fun getProblem(channelId: Long, text: String): String? {
+        val isDamaged = isDamaged(channelId)
+        if (isOff(channelId) || !isDamaged && !engine.isSecure(channelId)) return null
+        if (!canEncrypt()) return UNSUPPORTED
+        if (isDamaged) return DAMAGED
+        val problem = engine.getProblem(channelId)
+        if (problem != null) {
+            // Reads the newest messages and asks the others for the key, so the next try may work
+            engine.prepareSend(channelId)
+            return getRefusal(channelId, problem)
+        }
+        return if (getByteLength(text) > MAX_TEXT_BYTES) TOO_LONG else null
+    }
+
     /** Rejects with a [RefusedException] if the message has to be encrypted but can't be */
     fun prepare(draft: Draft): Promise<Outgoing> {
         // Discord sends failed messages again as they are
@@ -91,9 +110,21 @@ class Outbox(
             val encrypted = if (isReady) draft.text else engine.encrypt(draft.channelId, text, result.key, draft.editedId)
             Outgoing(encrypted, result.key)
         }
-        SendKey.Blocked -> throw RefusedException(BLOCKED)
-        SendKey.NotLetIn -> throw RefusedException(NOT_LET_IN)
-        SendKey.NoCopy -> throw RefusedException(NO_COPY)
         SendKey.None -> if (wasEncrypted) throw RefusedException(NO_KEYS) else withPassword(draft)
+        else -> throw RefusedException(getRefusal(draft.channelId, result))
+    }
+
+    private fun getRefusal(channelId: Long, problem: SendKey) = when (problem) {
+        SendKey.Blocked -> BLOCKED
+        SendKey.NotLetIn -> NOT_LET_IN
+        SendKey.NoCopy -> {
+            val view = engine.getGroupView(channelId)
+            when {
+                describeGroup(view).action == GroupAction.ASK -> MUST_ASK
+                view.state == GroupState.LOST -> NOT_LET_IN
+                else -> NO_COPY
+            }
+        }
+        else -> NO_KEYS
     }
 }

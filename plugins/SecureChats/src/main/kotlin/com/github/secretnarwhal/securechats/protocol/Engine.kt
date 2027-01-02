@@ -1248,19 +1248,26 @@ class Engine(
 
     private fun settle(channelId: Long) = platform.wait(SETTLE_MS).then { syncNow(channelId) }
 
+    /** Why this device can't make or use a key for the group, as far as it knows now */
+    private fun getGroupProblem(channelId: Long, userIds: List<Long>): SendKey? {
+        val group = getGroup(channelId)
+        if (getGroupState(channelId) == GroupState.CHOOSE) return SendKey.Blocked
+        if (getNewList(channelId, userIds) == null) {
+            val isIn = if (getList(group) != null) isReader(group, userId) else group.linked != null
+            return if (isIn) SendKey.NoCopy else SendKey.NotLetIn
+        }
+        return if (isStuck(channelId)) SendKey.NoCopy else null
+    }
+
     private fun prepareGroup(channelId: Long, attempts: Int = 3): Promise<SendKey> {
         val userIds = platform.getChannel(channelId)?.userIds
         check(userIds != null) { "This chat isn't loaded" }
         return syncDms(userIds).then {
+            val problem = getGroupProblem(channelId, userIds)
+            if (problem != null) return@then promises.resolved(problem)
             val group = getGroup(channelId)
-            if (getGroupState(channelId) == GroupState.CHOOSE) return@then promises.resolved(SendKey.Blocked)
-            val allowed = getNewList(channelId, userIds)
-            if (allowed == null) {
-                val isIn = if (getList(group) != null) isReader(group, userId) else group.linked != null
-                return@then promises.resolved(if (isIn) SendKey.NoCopy else SendKey.NotLetIn)
-            }
             // This can be only the user. Whoever is let in later can get the older messages too
-            if (isStuck(channelId)) return@then promises.resolved(SendKey.NoCopy)
+            val allowed = getNewList(channelId, userIds)!!
             val current = group.current
             val isDue = now() - group.since >= ROTATE_AFTER_MS || group.messages >= ROTATE_AFTER_MESSAGES
             val isSame = current != null && allowed.containsAll(current.allowedIds) &&
@@ -1604,6 +1611,13 @@ class Engine(
         if (record.dm != null) return record.dm.replies.values.any { it.session.keyId == message.keyId }
         val current = record.group?.current ?: return false
         return message.epoch > current.epoch && message.keyId !in record.group.seen
+    }
+
+    /** What [prepareSend] would refuse right now. It may know more after it read the newest messages */
+    fun getProblem(channelId: Long): SendKey? {
+        val channel = platform.getChannel(channelId)
+        if (channel?.isGroup != true) return SendKey.Blocked.takeIf { getSendKey(getState(channelId)) == it }
+        return if (isSecure(channelId)) getGroupProblem(channelId, channel.userIds) else null
     }
 
     /** The key to send with. It makes sure that the chat is up to date, and starts a new exchange if it is time for one */

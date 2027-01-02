@@ -11,6 +11,8 @@ import com.github.secretnarwhal.securechats.protocol.Promise
 import com.github.secretnarwhal.securechats.protocol.RawMessage
 import com.github.secretnarwhal.securechats.protocol.ReadResult
 import com.github.secretnarwhal.securechats.protocol.Replaced
+import com.github.secretnarwhal.securechats.protocol.askToJoin
+import com.github.secretnarwhal.securechats.protocol.connect
 import com.github.secretnarwhal.securechats.protocol.current
 import com.github.secretnarwhal.securechats.protocol.forgeKey
 import com.github.secretnarwhal.securechats.protocol.letIn
@@ -59,6 +61,7 @@ class OutboxTest {
         isDamaged = true
         val outbox = createOutbox(alice, hasPassword = true)
         assertEquals(DAMAGED, refuse { outbox.prepareNow("secret") })
+        assertEquals(DAMAGED, outbox.getProblem(dm, "secret"))
         isOff = true
         assertEquals("${PREFIX}terces", outbox.prepareNow("secret").text)
     }
@@ -148,18 +151,24 @@ class OutboxTest {
     @Test
     fun `what can't be encrypted is refused`() {
         val outbox = createOutbox(alice)
+        fun check(expected: String, text: String = "text") {
+            assertEquals(expected, outbox.getProblem(dm, text))
+            assertEquals(expected, refuse { outbox.prepareNow(text) })
+        }
         discord.connect(alice, bob)
-        assertEquals(TOO_LONG, refuse { outbox.prepareNow("ä".repeat(MAX_TEXT_BYTES / 2 + 1)) })
+        assertNull(outbox.getProblem(dm, "text"))
+        check(TOO_LONG, "ä".repeat(MAX_TEXT_BYTES / 2 + 1))
         canEncrypt = false
-        assertEquals(UNSUPPORTED, refuse { outbox.prepareNow("text") })
+        check(UNSUPPORTED)
         canEncrypt = true
 
         // A new device of Bob
         discord.devices.remove(bob)
         discord.addDevice(BOB, "new").start(dm)
         discord.pass()
-        assertEquals(BLOCKED, refuse { outbox.prepareNow("text") })
+        check(BLOCKED)
         isOff = true
+        assertNull(outbox.getProblem(dm, "text"))
         assertEquals("text", outbox.prepareNow("text").text)
         isOff = false
 
@@ -178,27 +187,56 @@ class OutboxTest {
             for (hasPassword in listOf(false, true)) for (draft in drafts) {
                 val outbox = createOutbox(device, hasPassword)
                 assertEquals(expected, refuse { discord.await(outbox.prepare(draft), 3000) })
+                assertEquals(expected, outbox.getProblem(GROUP, draft.text))
             }
         }
+        fun checkSent(device: KotlinDevice) {
+            val outbox = createOutbox(device)
+            assertNull(outbox.getProblem(GROUP, "text"))
+            assertNotNull(discord.await(outbox.prepare(Draft(GROUP, "text"))).key)
+        }
 
+        assertNull(createOutbox(alice).getProblem(GROUP, "text"))
         discord.startGroup(alice)
-        assertNotNull(discord.await(createOutbox(alice).prepare(Draft(GROUP, "text"))).key)
+        checkSent(alice)
         check(NOT_LET_IN, bob)
         discord.letIn(alice, BOB)
         discord.pass()
-        assertNotNull(discord.await(createOutbox(bob).prepare(Draft(GROUP, "text"))).key)
+        checkSent(bob)
 
         discord.forgeKey(CAROL, listOf(ALICE, BOB), replaces = Replaced(1, "1".repeat(16)))
         discord.pass()
         check(BLOCKED, bob)
         discord.await(bob.engine.stay(GROUP, bob.view.others.map { it.id }), 30_000)
-        assertNotNull(discord.await(createOutbox(bob).prepare(Draft(GROUP, "text"))).key)
+        checkSent(bob)
 
         // The next key lets in Carol, but there is no copy for Bob. He can't know if that is right
         alice.isOnline = false
         discord.forgeKey(ALICE, listOf(BOB, CAROL), replaces = replace(bob.current))
         discord.pass(0)
         check(NO_COPY, bob)
+        // Turning encryption off always helps
+        isOff = true
+        assertNull(createOutbox(bob).getProblem(GROUP, "text"))
+    }
+
+    @Test
+    fun `a new phone says what to do, because waiting doesn't help there`() {
+        discord.startGroup(alice, bob)
+        bob.isOnline = false
+        val phone = discord.addDevice(BOB, "new")
+        discord.connect(phone)
+        val outbox = createOutbox(phone)
+        fun check(expected: String) {
+            assertEquals(expected, outbox.getProblem(GROUP, "text"))
+            assertEquals(expected, refuse { discord.await(outbox.prepare(Draft(GROUP, "text")), 3000) })
+        }
+        check(MUST_ASK)
+        discord.askToJoin(phone)
+        check(NOT_LET_IN)
+        discord.letIn(alice, BOB)
+        discord.pass(300_000)
+        assertNull(outbox.getProblem(GROUP, "text"))
     }
 
     @Test

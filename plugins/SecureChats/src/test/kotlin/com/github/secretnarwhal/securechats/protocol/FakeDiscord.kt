@@ -1,5 +1,6 @@
 package com.github.secretnarwhal.securechats.protocol
 
+import org.junit.Assert.assertEquals
 import java.util.ArrayDeque
 import java.util.concurrent.Executor
 
@@ -10,6 +11,7 @@ const val DAVE = 100000000000000004
 const val ERIN = 100000000000000005
 const val GROUP = 500L
 const val PLAIN_RESULT = "plain"
+private val PROBLEMS = mapOf(SendKey.Blocked to "blocked", SendKey.NotLetIn to "not-let-in", SendKey.NoCopy to "no-copy")
 private const val MAX_STEPS = 3000
 
 /** Predictable, and the same as createRandom of PrivateCord */
@@ -204,7 +206,14 @@ class FakeDiscord : Executor {
         return checkNotNull(message) { "Not sent: $problem" }
     }
 
-    fun getProblem(device: Device, channelId: Long) = trySay(device, channelId, "hi").second
+    fun getProblem(device: Device, channelId: Long): String {
+        val (message, problem) = trySay(device, channelId, "hi")
+        // It has to be known before the next try, because the text only stays in the text box then
+        if (device is KotlinDevice && (message != null || problem in PROBLEMS.values)) {
+            assertEquals(problem, PROBLEMS[device.engine.getProblem(channelId)].orEmpty())
+        }
+        return problem
+    }
 
     fun see(device: Device, channelId: Long, message: RawMessage) = device.read(channelId, message, now)
 
@@ -334,9 +343,7 @@ class KotlinDevice(val discord: FakeDiscord, override val userId: Long, name: St
                         Sent(hide(engine.encrypt(channelId, text, key.key, editedId), "\uD83D\uDC4B"), "", allowedIds)
                     }
                     SendKey.None -> Sent(null, PLAIN_RESULT)
-                    SendKey.Blocked -> Sent(null, "blocked")
-                    SendKey.NotLetIn -> Sent(null, "not-let-in")
-                    SendKey.NoCopy -> Sent(null, "no-copy")
+                    else -> Sent(null, PROBLEMS.getValue(key))
                 }
             },
             { sent = Sent(null, "failed: ${it.message}") },
