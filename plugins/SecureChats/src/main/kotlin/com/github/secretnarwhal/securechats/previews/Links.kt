@@ -21,10 +21,15 @@ private val YOUTUBE = listOf("youtube.com", "youtu.be")
 
 /** Links in <> have no preview, like in other messages */
 private val LINK = Pattern.compile("(<?)(https://[^\\s<>|]+)")
+private const val EXPIRY_MARGIN_MS = 60 * 60 * 1000
 private const val AFTER_LINK = ".,!?)]}'\""
 
 /** Discord's proxy has the address of the file in the path: /external/hash/https/media.tenor.com/file.mp4 */
 private val PROXIED_HOST = Pattern.compile("^/external/[^/]+/(?:[^/]+/)?https?/([^/]+)/")
+
+/** Links to files on Discord stop working after a day, unless Discord signs them again */
+private val DISCORD_FILE = Pattern.compile("^https://(?:cdn\\.discordapp\\.com|media\\.discordapp\\.net)/(?:ephemeral-)?attachments/")
+private val EXPIRY = Pattern.compile("[?&]ex=([0-9a-f]{1,10})(?:[&#]|$)")
 
 /** GIFs that are copied from Discord end with their size, like #498x280 */
 private val SIZE = Pattern.compile("^(\\d{1,4})x(\\d{1,4})$")
@@ -50,6 +55,12 @@ fun isGifLink(url: String): Boolean {
     val proxied = PROXIED_HOST.matcher(parsed.path)
     val isProxied = isOneOf(host, listOf("discordapp.net")) && proxied.find()
     return isOneOf(if (isProxied) proxied.group(1)!!.lowercase(Locale.ROOT) else host, GIF_SITES)
+}
+
+fun mustSignAgain(url: String, now: Long): Boolean {
+    if (!DISCORD_FILE.matcher(url).find()) return false
+    val expiry = EXPIRY.matcher(url)
+    return !expiry.find() || expiry.group(1)!!.toLong(16) * 1000 < now + EXPIRY_MARGIN_MS
 }
 
 fun getLinkSize(url: String): Size? {

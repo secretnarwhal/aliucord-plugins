@@ -1,5 +1,6 @@
 package com.github.secretnarwhal.securechats
 
+import com.aliucord.Http
 import com.aliucord.Utils
 import com.aliucord.api.PatcherAPI
 import com.aliucord.utils.ReflectUtils
@@ -15,12 +16,14 @@ import com.discord.stores.StoreStream
 import com.discord.widgets.chat.list.WidgetChatList
 import com.github.secretnarwhal.securechats.protocol.RawMessage
 import de.robv.android.xposed.XC_MethodHook
+import org.json.JSONObject
 import rx.subjects.Subject
 import java.lang.reflect.Member
 import java.lang.reflect.Modifier
 
 private const val DM = 1
 private const val GROUP_DM = 3
+private const val TIMEOUT_MS = 15_000
 
 fun isPrivate(channel: Channel) = channel.type == DM || channel.type == GROUP_DM
 
@@ -74,6 +77,15 @@ fun PatcherAPI.last(method: Member, callback: (XC_MethodHook.MethodHookParam) ->
             override fun beforeHookedMethod(param: MethodHookParam) = callback(param)
         },
     )
+}
+
+/** Asks Discord for a link to one of its files that works for another day */
+fun signAgain(url: String): String {
+    val request = Http.Request.newDiscordRequest("/attachments/refresh-urls", "POST").setRequestTimeout(TIMEOUT_MS)
+    return request.executeWithJson(mapOf("attachment_urls" to listOf(url))).use {
+        it.assertOk()
+        JSONObject(it.text()).getJSONArray("refreshed_urls").getJSONObject(0).getString("refreshed")
+    }
 }
 
 /** Draws the messages on the screen again. [onError] is called if their files and previews can't be updated */

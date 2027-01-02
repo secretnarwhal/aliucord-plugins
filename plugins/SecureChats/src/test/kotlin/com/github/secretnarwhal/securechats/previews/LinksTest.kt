@@ -28,6 +28,26 @@ class LinksTest {
         assertFalse(isGifLink("https://example.org/external/abc/https/media.tenor.com/x/cat.mp4"))
     }
 
+    @Test fun signsLinksToDiscordAgain() {
+        val now = 0x6000_0000 * 1000L
+        val file = "https://cdn.discordapp.com/attachments/1/2/cat.gif"
+        val hour = 60 * 60
+        fun expiresIn(seconds: Int) = "?ex=${(0x6000_0000 + seconds).toString(16)}&is=1&hm=2"
+
+        for (end in listOf("", "?", "?ex=", "?ex=zz", "?ex=0", "?hex=7fffffff", "?ex=fffffffffffff", expiresIn(-5), expiresIn(hour - 1))) {
+            assertTrue(end, mustSignAgain(file + end, now))
+        }
+        for (end in listOf(expiresIn(hour), "?is=1&ex=7fffffff", "?ex=7fffffff#498x280")) assertFalse(end, mustSignAgain(file + end, now))
+        assertTrue(mustSignAgain("https://media.discordapp.net/ephemeral-attachments/1/2/cat.gif", now))
+
+        val others = listOf(
+            "https://cdn.discordapp.com/emojis/1.png", "https://media.discordapp.net/external/a/https/x.com/attachments/",
+            "http://cdn.discordapp.com/attachments/1", "https://cdn.discordapp.com.evil.org/attachments/1",
+            "https://evil.org/https://cdn.discordapp.com/attachments/1", "https://cdn-discordapp.com/attachments/1",
+        )
+        for (url in others) assertFalse(url, mustSignAgain(url, now))
+    }
+
     @Test fun readsSizes() {
         val size = getLinkSize("https://media.tenor.com/cat.mp4#498x280")!!
         assertEquals(498 to 280, size.width to size.height)

@@ -31,7 +31,7 @@ class SecureChats : Plugin() {
         val web = Web()
         val player = Player(web)
         val files = Files(context, chats, player, logger, ::refresh)
-        val previews = LinkPreviews(context, web, player, ::refresh)
+        val previews = LinkPreviews(context, web, player, ::signAgain, ::refresh)
         val sending = Sending(chats, files, patcher, logger, ::openChat)
         val notifications = Notifications(chats, patcher)
         running = Running(chats, files, previews, sending, notifications)

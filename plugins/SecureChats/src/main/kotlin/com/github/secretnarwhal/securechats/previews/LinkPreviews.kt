@@ -56,7 +56,13 @@ class Preview(
 )
 
 /** Makes the previews that Discord can't, because it doesn't know the links in encrypted messages */
-class LinkPreviews(context: Context, private val web: Web, private val player: Player, private val onLoaded: () -> Unit) {
+class LinkPreviews(
+    context: Context,
+    private val web: Web,
+    private val player: Player,
+    private val signAgain: (url: String) -> String,
+    private val onLoaded: () -> Unit,
+) {
     private class Loaded(val preview: Preview?, val failedAt: Long?)
 
     private val directory = File(context.cacheDir, "securechats-previews")
@@ -118,13 +124,19 @@ class LinkPreviews(context: Context, private val web: Web, private val player: P
         private val isGif = isGifLink(link)
 
         /** Returns null if there is nothing to show */
-        fun load(): Preview? = web.open(link, 0, isAllowed).use { response ->
+        fun load(): Preview? = web.open(getAddress(), 0, isAllowed).use { response ->
             when {
                 response.mimeType.startsWith("image/") -> loadPicture(response)?.let { Preview(link, PreviewType.IMAGE, it) }
                 response.mimeType.startsWith("video/") -> loadVideo(response, getLinkSize(link))?.toPreview()
                 "html" in response.mimeType -> loadPage(response)
                 else -> null
             }
+        }
+
+        private fun getAddress() = try {
+            if (mustSignAgain(link, System.currentTimeMillis())) signAgain(link) else link
+        } catch (_: Exception) {
+            link
         }
 
         private fun save(response: Response, extension: String): File? {
