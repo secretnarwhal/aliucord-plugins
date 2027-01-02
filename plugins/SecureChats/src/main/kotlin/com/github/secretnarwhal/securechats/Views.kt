@@ -12,6 +12,7 @@ import com.aliucord.Utils
 import com.aliucord.utils.DimenUtils
 import com.aliucord.views.Button
 import com.aliucord.views.DangerButton
+import com.discord.views.CheckedSetting
 import com.github.secretnarwhal.securechats.protocol.Promise
 import com.lytefast.flexinput.R
 
@@ -32,6 +33,13 @@ class Views(private val context: Context, private val parent: ViewGroup, private
     fun title(text: String) = text(text, R.i.UiKit_TextView_H2_Bold)
 
     fun body(text: String) = text(text, R.i.UiKit_TextView)
+
+    fun switch(text: String, details: String, isOn: Boolean, onChange: (Boolean) -> Unit) {
+        val setting = Utils.createCheckedSetting(context, CheckedSetting.ViewType.SWITCH, text, details)
+        setting.isChecked = isOn
+        setting.setOnCheckedListener { onChange(it) }
+        add(setting)
+    }
 
     fun button(text: String, isDangerous: Boolean = false, onPress: () -> Unit) {
         val button = if (isDangerous) DangerButton(context) else Button(context)

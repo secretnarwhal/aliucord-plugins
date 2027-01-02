@@ -25,6 +25,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 private const val COVER = "cover"
+private const val PREVIEW_EVERY_SITE = "previewEverySite"
 private const val MIN_ANDROID = Build.VERSION_CODES.M
 private const val USER_MESSAGE = 0
 private const val REPLY = 19
@@ -64,6 +65,14 @@ class Chats(
     var cover: String
         get() = settings.getString(COVER, DEFAULT_COVER)
         set(value) = settings.setString(COVER, value)
+
+    /** Otherwise only links to well-known sites have previews */
+    var isEverySiteAllowed: Boolean
+        get() = settings.getBool(PREVIEW_EVERY_SITE, false)
+        set(value) {
+            settings.setBool(PREVIEW_EVERY_SITE, value)
+            notifyListeners()
+        }
 
     fun addListener(listener: () -> Unit) {
         listeners.add(listener)

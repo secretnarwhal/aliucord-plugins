@@ -10,10 +10,12 @@ import com.aliucord.wrappers.ChannelWrapper.Companion.recipients
 import com.aliucord.wrappers.ChannelWrapper.Companion.type
 import com.discord.api.channel.Channel
 import com.discord.models.message.Message
+import com.discord.stores.StoreMessagesHolder
 import com.discord.stores.StoreStream
 import com.discord.widgets.chat.list.WidgetChatList
 import com.github.secretnarwhal.securechats.protocol.RawMessage
 import de.robv.android.xposed.XC_MethodHook
+import rx.subjects.Subject
 import java.lang.reflect.Member
 import java.lang.reflect.Modifier
 
@@ -74,9 +76,28 @@ fun PatcherAPI.last(method: Member, callback: (XC_MethodHook.MethodHookParam) ->
     )
 }
 
-/** Draws the messages on the screen again */
-fun refreshMessages() {
+/** Draws the messages on the screen again. [onError] is called if their files and previews can't be updated */
+fun refreshMessages(onError: (Throwable) -> Unit = { }) {
     Utils.mainThread.post {
+        try {
+            publishMessages()
+        } catch (e: Throwable) {
+            onError(e)
+        }
         Utils.widgetChatList?.let { WidgetChatList.`access$getAdapter$p`(it)?.notifyDataSetChanged() }
+    }
+}
+
+/** Discord only makes the list with files and previews again if it gets a new list of messages */
+private fun publishMessages() {
+    val holder = ReflectUtils.getField(StoreStream.getMessages(), "holder") as StoreMessagesHolder
+    synchronized(holder) {
+        @Suppress("UNCHECKED_CAST")
+        val snapshot = ReflectUtils.getField(holder, "messagesSnapshot") as Map<Long, List<Message>>
+        val channelId = StoreStream.getChannelsSelected().id
+        val messages = snapshot[channelId] ?: return
+        @Suppress("UNCHECKED_CAST")
+        val publisher = holder.messagesPublisher as Subject<Map<Long, List<Message>>, *>
+        publisher.onNext(HashMap(snapshot).apply { put(channelId, ArrayList(messages)) })
     }
 }

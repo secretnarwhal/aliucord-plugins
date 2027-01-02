@@ -4,6 +4,9 @@ import android.content.Context
 import com.aliucord.Utils
 import com.aliucord.annotations.AliucordPlugin
 import com.aliucord.entities.Plugin
+import com.github.secretnarwhal.securechats.previews.LinkPreviews
+import com.github.secretnarwhal.securechats.previews.Player
+import com.github.secretnarwhal.securechats.previews.Web
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val REFRESH_DELAY_MS = 500L
@@ -12,24 +15,35 @@ private const val SHEET = "SecureChat"
 @AliucordPlugin(requiresRestart = false)
 @Suppress("unused")
 class SecureChats : Plugin() {
-    private class Running(val chats: Chats, val files: Files, val sending: Sending, val notifications: Notifications)
+    private class Running(
+        val chats: Chats,
+        val files: Files,
+        val previews: LinkPreviews,
+        val sending: Sending,
+        val notifications: Notifications,
+    )
 
     @Volatile private var running: Running? = null
     private val isRefreshing = AtomicBoolean()
 
     override fun start(context: Context) {
         val chats = Chats(context, settings, logger, EncryptDMsLink)
-        val files = Files(context, chats, logger, ::refresh)
+        val web = Web()
+        val player = Player(web)
+        val files = Files(context, chats, player, logger, ::refresh)
+        val previews = LinkPreviews(context, web, player, ::refresh)
         val sending = Sending(chats, files, patcher, logger, ::openChat)
         val notifications = Notifications(chats, patcher)
-        running = Running(chats, files, sending, notifications)
+        running = Running(chats, files, previews, sending, notifications)
 
         // First, so that nothing is sent unencrypted if something else fails
         sending.start()
         chats.addListener(::refresh)
         // Without these messages and keys are missed, so nothing may be sent in secure chats
         if (!tryStart(Receiving(chats, patcher, logger)::start)) chats.isBroken = true
-        tryStart(Rendering(chats, files, patcher, logger)::start)
+        tryStart { player.start(patcher) }
+        tryStart(previews::start)
+        tryStart(Rendering(chats, files, previews, patcher, logger)::start)
         tryStart(files::start)
         commands.registerCommand("secure", "Start a secure chat here, compare codes, or answer a warning", emptyList()) {
             openChat(it.channelId)
@@ -53,6 +67,7 @@ class SecureChats : Plugin() {
         commands.unregisterAll()
         running?.chats?.stop()
         running?.files?.stop()
+        running?.previews?.stop()
         running = null
         refreshMessages()
     }
@@ -83,7 +98,7 @@ class SecureChats : Plugin() {
             } catch (e: Throwable) {
                 logger.error("The notifications couldn't be changed", e)
             }
-            refreshMessages()
+            refreshMessages { logger.warn("Files and previews may be missing", it) }
         }, REFRESH_DELAY_MS)
     }
 }

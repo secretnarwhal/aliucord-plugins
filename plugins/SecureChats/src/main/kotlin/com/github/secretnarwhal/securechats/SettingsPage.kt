@@ -65,6 +65,14 @@ class SettingsPage(private val chats: Chats, private val files: Files, private v
         input.editText.filters = arrayOf(InputFilter.LengthFilter(MAX_COVER))
         addView(input)
 
+        views.title("Link previews")
+        views.switch(
+            "Link previews from every site",
+            "Your phone loads previews in secure chats itself, so the site sees your IP address. When this is off, only well-known " +
+                "sites have them.",
+            chats.isEverySiteAllowed,
+        ) { chats.isEverySiteAllowed = it }
+
         views.title("Your devices")
         showDevices(views)
         shownState = getState()

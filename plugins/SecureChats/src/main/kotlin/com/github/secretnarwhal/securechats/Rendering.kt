@@ -25,19 +25,31 @@ import com.discord.widgets.chat.list.entries.ChatListEntry
 import com.discord.widgets.chat.list.entries.MessageEntry
 import com.discord.widgets.chat.list.utils.EmbeddedMessageParser
 import com.facebook.drawee.span.DraweeSpanStringBuilder
+import com.github.secretnarwhal.securechats.previews.LinkPreviews
+import com.github.secretnarwhal.securechats.previews.createEmbed
 import com.lytefast.flexinput.R
 import de.robv.android.xposed.XC_MethodHook.MethodHookParam
 import java.lang.reflect.Member
 
 private const val LABEL_SIZE = 0.75f
+private const val SUPPRESS_EMBEDS = 1L shl 2
+
+/** The parameter of Discord's setting for previews */
+private const val RENDER_EMBEDS = 5
 
 /** Shows messages and files decrypted. The stores of Discord keep the encrypted ones */
-class Rendering(private val chats: Chats, private val files: Files, private val patcher: PatcherAPI, private val logger: Logger) {
+class Rendering(
+    private val chats: Chats,
+    private val files: Files,
+    private val previews: LinkPreviews,
+    private val patcher: PatcherAPI,
+    private val logger: Logger,
+) {
     /** What to write under the message that is drawn right now */
     private val label = ThreadLocal<String>()
 
     fun start() {
-        for (install in listOf(::showMessages, ::showReplies, ::showActions, ::showFiles, ::openFiles)) {
+        for (install in listOf(::showMessages, ::showReplies, ::showActions, ::showFiles, ::openFiles, ::showPreviews)) {
             try {
                 install()
             } catch (e: Throwable) {
@@ -147,7 +159,24 @@ class Rendering(private val chats: Chats, private val files: Files, private val 
             Function1::class.java,
         )
         before(download) { param ->
-            if (files.save((param.args[1] as Uri).toString())) param.result = null
+            val url = (param.args[1] as Uri).toString()
+            if (files.save(url)) param.result = null
+            val preview = previews.findFile(url) ?: return@before
+            files.save(preview.name, preview)
+            param.result = null
+        }
+    }
+
+    private fun showPreviews() {
+        val create = ChatListEntry.Companion::class.java.declaredMethods.single { it.name == "createEmbedEntries" }
+        before(create) { param ->
+            val message = param.args[0] as Message
+            val isHidden = param.args[RENDER_EMBEDS] != true || (message.flags ?: 0) and SUPPRESS_EMBEDS != 0L
+            if (isHidden || message.hasEmbeds()) return@before
+            val text = chats.show(message)?.text ?: return@before
+            val embeds = previews.get(text, chats.isEverySiteAllowed).map(::createEmbed)
+            // Discord looks for spoilers in the text
+            if (embeds.isNotEmpty()) param.args[0] = message.with("content", text).with("embeds", embeds)
         }
     }
 }

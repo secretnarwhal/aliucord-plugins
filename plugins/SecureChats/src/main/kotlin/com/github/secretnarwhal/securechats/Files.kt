@@ -2,10 +2,6 @@ package com.github.secretnarwhal.securechats
 
 import android.content.ContentValues
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Matrix
-import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -18,10 +14,12 @@ import com.aliucord.wrappers.messages.AttachmentWrapper.Companion.filename
 import com.aliucord.wrappers.messages.AttachmentWrapper.Companion.proxyUrl
 import com.aliucord.wrappers.messages.AttachmentWrapper.Companion.size
 import com.aliucord.wrappers.messages.AttachmentWrapper.Companion.url
+import com.aliucord.wrappers.messages.AttachmentWrapper.Companion.width
 import com.discord.api.message.attachment.MessageAttachment
 import com.discord.models.message.Message
 import com.discord.utilities.attachments.AttachmentUtilsKt
 import com.discord.utilities.rest.RestAPI
+import com.github.secretnarwhal.securechats.previews.Player
 import com.github.secretnarwhal.securechats.protocol.FILE_HEADER_BYTES
 import com.github.secretnarwhal.securechats.protocol.FileContent
 import com.github.secretnarwhal.securechats.protocol.MessageKey
@@ -37,12 +35,11 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.Collections
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.regex.Pattern
 import kotlin.math.abs
 
-private const val EXTENSION = ".vcenc"
+private const val EXTENSION = "vcenc"
 private const val SPOILER = "SPOILER_"
 private const val FAILED_FILE = "Not sent: a file couldn't be encrypted. It may be too big"
 private const val OLD_FILE = "Not sent: the files were encrypted with an older key. Attach them again"
@@ -59,15 +56,10 @@ private const val TIMEOUT_MS = 60_000
 private const val FAILED_DELAY_MS = 30_000
 private const val KEEP_SEALED_MS = 24 * 60 * 60 * 1000L
 
-/** Bigger pictures are shown smaller, because Discord expects that its server does that */
-private const val MAX_PIXELS = 2048
-private const val JPEG_QUALITY = 90
-
 private val HOSTS = listOf("cdn.discordapp.com", "media.discordapp.net")
-private val IMAGE_TYPES = mapOf("image/png" to "png", "image/jpeg" to "jpg", "image/gif" to "gif", "image/webp" to "webp")
-private val SEALED_NAME = Pattern.compile("filename=\"(?:$SPOILER)?([0-9a-f-]{36}\\$EXTENSION)\"")
+private val SEALED_NAME = Pattern.compile("filename=\"(?:$SPOILER)?([0-9a-f-]{36}\\.$EXTENSION)\"")
 
-fun isSealed(attachment: MessageAttachment) = attachment.filename.endsWith(EXTENSION)
+fun isSealed(attachment: MessageAttachment) = attachment.filename.endsWith(".$EXTENSION")
 
 /** Discord has no getter for it */
 private val MessageAttachment.id get() = ReflectUtils.getField(this, "id") as Long
@@ -84,7 +76,13 @@ private fun InputStream.readUpTo(limit: Int): ByteArray {
 }
 
 /** Encrypts files that are sent, and loads and decrypts those of others. Decrypted ones are only kept until the next start */
-class Files(private val context: Context, private val chats: Chats, private val logger: Logger, private val onOpened: () -> Unit) {
+class Files(
+    private val context: Context,
+    private val chats: Chats,
+    private val player: Player,
+    private val logger: Logger,
+    private val onOpened: () -> Unit,
+) {
     private class Opened(val attachment: MessageAttachment, val label: String, val file: File, val name: String)
 
     private val sealedFiles = File(context.cacheDir, "securechats-sealed")
@@ -97,7 +95,7 @@ class Files(private val context: Context, private val chats: Chats, private val 
     private val loading: MutableSet<Long> = Collections.synchronizedSet(HashSet<Long>())
 
     fun start() = Utils.threadPool.execute {
-        deleteOpened()
+        deleteFiles(openedFiles)
         // Discord may still have to send the others again
         for (file in sealedFiles.listFiles().orEmpty()) {
             if (System.currentTimeMillis() - file.lastModified() > KEEP_SEALED_MS) file.delete()
@@ -108,16 +106,7 @@ class Files(private val context: Context, private val chats: Chats, private val 
         opened.clear()
         messages.clear()
         failed.clear()
-        deleteOpened()
-    }
-
-    private fun deleteOpened() {
-        for (file in openedFiles.listFiles().orEmpty()) file.delete()
-    }
-
-    private fun createFile(directory: File, extension: String): File {
-        if (!directory.isDirectory && !directory.mkdirs()) throw IOException("The folder couldn't be created")
-        return File(directory, "${UUID.randomUUID()}$extension")
+        deleteFiles(openedFiles)
     }
 
     // Sending
@@ -186,7 +175,8 @@ class Files(private val context: Context, private val chats: Chats, private val 
 
     /** Returns whether this took care of it */
     fun onTap(attachment: MessageAttachment): Boolean {
-        if (find(attachment.url) != null) return !isImage(attachment) && save(attachment.url)
+        // Discord can show the pictures and videos
+        if (find(attachment.url) != null) return attachment.width == null && save(attachment.url)
         val message = messages[attachment.id] ?: return false
         Utils.showToast("Decrypting…")
         load(message, attachment) { isDone ->
@@ -194,8 +184,6 @@ class Files(private val context: Context, private val chats: Chats, private val 
         }
         return true
     }
-
-    private fun isImage(attachment: MessageAttachment) = IMAGE_TYPES.values.any { attachment.url.endsWith(".$it") }
 
     private fun load(message: Message, attachment: MessageAttachment, onDone: (Boolean) -> Unit) {
         val id = attachment.id
@@ -240,56 +228,34 @@ class Files(private val context: Context, private val chats: Chats, private val 
         val content = openFile(found.key ?: return null, bytes)
         val meta = JSONObject(content.meta)
         val name = File(meta.optString("filename")).name.ifEmpty { "file" }
-        val extension = IMAGE_TYPES[meta.optString("mimeType")]
-        val file = createFile(openedFiles, if (extension == null) ".bin" else ".$extension")
+        val mimeType = meta.optString("mimeType")
+        val videoType = if (player.isReady) VIDEO_TYPES[mimeType] else null
+        val extension = IMAGE_TYPES[mimeType] ?: videoType
+        var file = createFile(openedFiles, extension ?: "bin")
         file.writeBytes(content.bytes)
 
-        val picture = if (extension == null) null else preparePicture(file)
-        val url = Uri.fromFile(picture?.file ?: file).toString()
+        val media = when {
+            extension == null -> null
+            videoType == null -> preparePicture(file)
+            else -> readVideo({ it.setDataSource(file.path) }) { it.getSize() }?.let { Media(file, it.width, it.height) }
+        }
+        if (media == null && extension != null) {
+            // Discord decides by the name whether it's a picture or video
+            val other = createFile(openedFiles, "bin")
+            if (!file.renameTo(other)) throw IOException("The file couldn't be renamed")
+            file = other
+        }
+        val url = Uri.fromFile(media?.file ?: file).toString()
         val shownName = if (attachment.filename.startsWith(SPOILER)) SPOILER + name else name
         val shown = attachment
             .with("filename", shownName)
-            .with("url", if (picture == null && extension != null) "$url.bin" else url)
+            .with("url", url)
             .with("proxyUrl", url)
             .with("size", content.bytes.size.toLong())
-            .with("width", picture?.width)
-            .with("height", picture?.height)
+            .with("width", media?.width)
+            .with("height", media?.height)
         val label = getLabel(found.epoch, content.time, found.isOutdated, abs(time - content.time) > WRONG_TIME_MS)
         return Opened(shown, label, file, name)
-    }
-
-    private class Picture(val file: File, val width: Int, val height: Int)
-
-    /** Returns null if it can't be shown */
-    private fun preparePicture(file: File): Picture? {
-        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.path, options)
-        val (width, height) = options.outWidth to options.outHeight
-        if (width <= 0 || height <= 0) return null
-        val degrees = getRotation(file)
-        if (maxOf(width, height) <= MAX_PIXELS) {
-            return if (degrees % 180 == 0) Picture(file, width, height) else Picture(file, height, width)
-        }
-
-        var sample = 2
-        while (maxOf(width, height) / sample > MAX_PIXELS) sample *= 2
-        val small = BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
-        val turned = Bitmap.createBitmap(small, 0, 0, small.width, small.height, Matrix().apply { postRotate(degrees.toFloat()) }, true)
-        val format = if (turned.hasAlpha()) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
-        val preview = createFile(openedFiles, if (turned.hasAlpha()) ".png" else ".jpg")
-        preview.outputStream().use { turned.compress(format, JPEG_QUALITY, it) }
-        return Picture(preview, turned.width, turned.height)
-    }
-
-    private fun getRotation(file: File) = try {
-        when (ExifInterface(file.path).getAttributeInt(ExifInterface.TAG_ORIENTATION, 0)) {
-            ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_TRANSPOSE -> 90
-            ExifInterface.ORIENTATION_ROTATE_180, ExifInterface.ORIENTATION_FLIP_VERTICAL -> 180
-            ExifInterface.ORIENTATION_ROTATE_270, ExifInterface.ORIENTATION_TRANSVERSE -> 270
-            else -> 0
-        }
-    } catch (_: IOException) {
-        0
     }
 
     // Saving
@@ -302,9 +268,14 @@ class Files(private val context: Context, private val chats: Chats, private val 
     /** Saves a decrypted file in the phone's downloads. Returns false if it isn't one */
     fun save(url: String): Boolean {
         val found = find(url) ?: return false
+        save(found.name, found.file)
+        return true
+    }
+
+    fun save(name: String, file: File) {
         Utils.threadPool.execute {
             val text = try {
-                save(found.name) { output -> found.file.inputStream().use { it.copyTo(output) } }
+                save(name) { output -> file.inputStream().use { it.copyTo(output) } }
                 "Saved to your downloads"
             } catch (e: Exception) {
                 logger.error("A file couldn't be saved", e)
@@ -312,7 +283,6 @@ class Files(private val context: Context, private val chats: Chats, private val 
             }
             Utils.showToast(text)
         }
-        return true
     }
 
     fun save(name: String, write: (java.io.OutputStream) -> Unit) {
