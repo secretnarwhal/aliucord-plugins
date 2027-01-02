@@ -8,7 +8,6 @@ import com.github.secretnarwhal.securechats.protocol.Promises
 import com.github.secretnarwhal.securechats.protocol.RawMessage
 import com.github.secretnarwhal.securechats.protocol.ReadResult
 import com.github.secretnarwhal.securechats.protocol.SendKey
-import com.github.secretnarwhal.securechats.protocol.hide
 import com.github.secretnarwhal.securechats.protocol.parse
 import java.util.concurrent.Executor
 
@@ -57,7 +56,6 @@ class Outbox(
     private val isOff: (channelId: Long) -> Boolean,
     private val isDamaged: (channelId: Long) -> Boolean,
     private val canEncrypt: () -> Boolean,
-    private val getCover: () -> String,
 ) {
     /** Rejects with a [RefusedException] if the message has to be encrypted but can't be */
     fun prepare(draft: Draft): Promise<Outgoing> {
@@ -90,7 +88,7 @@ class Outbox(
             val text = sealed?.text ?: passwords.decrypt(draft.text) ?: draft.text
             if (getByteLength(text) > MAX_TEXT_BYTES) throw RefusedException(TOO_LONG)
             val isReady = text.isEmpty() || sealed?.keyId == result.key.keyId
-            val encrypted = if (isReady) draft.text else hide(engine.encrypt(draft.channelId, text, result.key, draft.editedId), getCover())
+            val encrypted = if (isReady) draft.text else engine.encrypt(draft.channelId, text, result.key, draft.editedId)
             Outgoing(encrypted, result.key)
         }
         SendKey.Blocked -> throw RefusedException(BLOCKED)

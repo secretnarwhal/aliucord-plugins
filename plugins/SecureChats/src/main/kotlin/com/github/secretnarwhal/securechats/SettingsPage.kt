@@ -1,8 +1,6 @@
 package com.github.secretnarwhal.securechats
 
 import android.Manifest
-import android.text.Editable
-import android.text.InputFilter
 import android.text.InputType
 import android.view.View
 import androidx.activity.result.ActivityResultCallback
@@ -13,11 +11,7 @@ import com.aliucord.Utils
 import com.aliucord.fragments.ConfirmDialog
 import com.aliucord.fragments.InputDialog
 import com.aliucord.utils.DimenUtils
-import com.aliucord.views.TextInput
-import com.discord.utilities.view.text.TextWatcher
-import com.github.secretnarwhal.securechats.protocol.DEFAULT_COVER
 import com.github.secretnarwhal.securechats.protocol.Engine
-import com.github.secretnarwhal.securechats.protocol.MAX_COVER
 import com.github.secretnarwhal.securechats.protocol.ProtocolException
 import com.github.secretnarwhal.securechats.protocol.QrProgress
 import com.github.secretnarwhal.securechats.protocol.Transfer
@@ -47,24 +41,6 @@ class SettingsPage(private val chats: Chats, private val files: Files, private v
 
         views.title("Secure chats")
         views.body("Open a direct message or a group and use /secure to start a secure chat, compare codes or answer a warning.")
-
-        views.title("What others see")
-        views.body(
-            "Messages of secure chats look like this for everybody who can't read them. It can be a phrase or an emoji. " +
-                "If it is empty, they see “$DEFAULT_COVER”.",
-        )
-        val input = TextInput(
-            view.context,
-            DEFAULT_COVER,
-            chats.cover,
-            object : TextWatcher() {
-                override fun afterTextChanged(text: Editable) {
-                    chats.cover = text.toString()
-                }
-            },
-        )
-        input.editText.filters = arrayOf(InputFilter.LengthFilter(MAX_COVER))
-        addView(input)
 
         views.title("Your devices")
         showDevices(views)

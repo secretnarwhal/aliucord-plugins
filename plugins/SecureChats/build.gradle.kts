@@ -1,9 +1,12 @@
-version = "1.0.0"
+version = "1.0.1"
 description = "End-to-end encrypted DMs and group DMs. The keys never leave your devices."
 
 aliucord {
     changelog.set(
         """
+        # 1.0.1
+        * Messages are sent as visible encrypted text, because Discord lost the hidden part
+
         # 1.0.0
         * Secure chats in DMs and group DMs, compatible with PrivateCord
         """.trimIndent(),

@@ -4,9 +4,7 @@ import android.content.Context
 import android.os.Build
 import com.aliucord.Logger
 import com.aliucord.Utils
-import com.aliucord.api.SettingsAPI
 import com.discord.models.message.Message
-import com.github.secretnarwhal.securechats.protocol.DEFAULT_COVER
 import com.github.secretnarwhal.securechats.protocol.Engine
 import com.github.secretnarwhal.securechats.protocol.Event
 import com.github.secretnarwhal.securechats.protocol.MAX_TEXT_BYTES
@@ -26,7 +24,6 @@ import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
-private const val COVER = "cover"
 private const val MIN_ANDROID = Build.VERSION_CODES.M
 private const val USER_MESSAGE = 0
 private const val REPLY = 19
@@ -42,7 +39,6 @@ class Shown(val text: String?, val label: String)
 /** Has the keys of the account that is logged in */
 class Chats(
     private val context: Context,
-    private val settings: SettingsAPI,
     private val logger: Logger,
     private val passwords: Passwords,
 ) {
@@ -53,7 +49,7 @@ class Chats(
         private val damaged: Set<Long>,
         @Volatile var off: Set<Long>,
     ) {
-        val outbox = Outbox(engine, executor, passwords, { it in off }, ::isDamaged, { !isBroken }, { cover })
+        val outbox = Outbox(engine, executor, passwords, { it in off }, ::isDamaged, { !isBroken })
 
         /** Until there are new keys */
         fun isDamaged(channelId: Long) = channelId in damaged && !engine.isSecure(channelId)
@@ -87,10 +83,6 @@ class Chats(
     private val current get() = loaded?.takeIf { it.engine.userId == getMyId() }
 
     val engine get() = current?.engine
-
-    var cover: String
-        get() = settings.getString(COVER, DEFAULT_COVER)
-        set(value) = settings.setString(COVER, value)
 
     fun addListener(listener: () -> Unit) {
         listeners.add(listener)

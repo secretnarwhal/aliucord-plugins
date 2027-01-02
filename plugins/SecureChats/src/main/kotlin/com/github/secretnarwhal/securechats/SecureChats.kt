@@ -18,7 +18,7 @@ class SecureChats : Plugin() {
     private val isRefreshing = AtomicBoolean()
 
     override fun start(context: Context) {
-        val chats = Chats(context, settings, logger, EncryptDMsLink)
+        val chats = Chats(context, logger, EncryptDMsLink)
         val files = Files(context, chats, logger, ::refresh)
         val sending = Sending(chats, files, patcher, logger, ::openChat)
         val notifications = Notifications(chats, patcher)
