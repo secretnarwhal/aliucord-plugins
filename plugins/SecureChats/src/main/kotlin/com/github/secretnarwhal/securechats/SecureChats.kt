@@ -27,15 +27,25 @@ class SecureChats : Plugin() {
         // First, so that nothing is sent unencrypted if something else fails
         sending.start()
         chats.addListener(::refresh)
-        Receiving(chats, patcher, logger).start()
-        Rendering(chats, files, patcher, logger).start()
-        files.start()
+        // Without these messages and keys are missed, so nothing may be sent in secure chats
+        if (!tryStart(Receiving(chats, patcher, logger)::start)) chats.isBroken = true
+        tryStart(Rendering(chats, files, patcher, logger)::start)
+        tryStart(files::start)
         commands.registerCommand("secure", "Start a secure chat here, compare codes, or answer a warning", emptyList()) {
             openChat(it.channelId)
             null
         }
         settingsTab = SettingsTab(SettingsPage::class.java).withArgs(chats, files, logger)
-        notifications.start()
+        tryStart(notifications::start)
+    }
+
+    /** The command and the settings have to work even if Discord changed something */
+    private fun tryStart(start: () -> Unit): Boolean = try {
+        start()
+        true
+    } catch (e: Throwable) {
+        logger.error("This version of Discord isn't supported", e)
+        false
     }
 
     override fun stop(context: Context) {
