@@ -14,6 +14,9 @@ object Type {
     const val GROUP_SHARE = 0x24
     const val GROUP_HISTORY = 0x25
     const val JOIN = 0x26
+
+    /** Only newer versions read it, and this one hides it */
+    const val ROLES = 0x27
     const val DEVICES = 0x30
 }
 

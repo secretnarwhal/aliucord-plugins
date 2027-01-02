@@ -9,11 +9,11 @@ import org.junit.Test
 
 private val TYPES = listOf(
     Type.TEXT, Type.INIT, Type.REPLY, Type.CONFIRM, Type.REQUEST, Type.PAIR, Type.GROUP_KEY, Type.GROUP_SHARE, Type.GROUP_HISTORY, Type.JOIN,
-    Type.DEVICES,
+    Type.ROLES, Type.DEVICES,
 )
 
 /** These don't have much that can be checked */
-private val MARKED = listOf(Type.REQUEST, Type.GROUP_HISTORY, Type.DEVICES)
+private val MARKED = listOf(Type.REQUEST, Type.GROUP_HISTORY, Type.ROLES, Type.DEVICES)
 
 /** A port of short.test.ts */
 class ShortTest {
@@ -46,6 +46,7 @@ class ShortTest {
             messages += text
             messages += createPair(ALICE, BOB, parse(text)!!.bytes)
         }
+        messages += toText(concat(header(Type.ROLES), random(1241)))
         return messages
     }
 
@@ -82,8 +83,8 @@ class ShortTest {
 
     @Test
     fun `versions that don't know a type would show it, so that one isn't short`() {
-        for (type in listOf(0x02, 0x14, 0x20, 0x21, 0x27, 0x40, 0xff)) {
-            val text = toBase64(concat(header(type), random(100)))
+        for (type in listOf(0x02, 0x14, 0x20, 0x21, Type.ROLES, 0x28, 0x40, 0xff)) {
+            val text = toBase64(concat(header(type), random(if (type == Type.ROLES) 1240 else 100)))
             assertEquals(text, shorten(text))
             assertEquals(type, parse(text)!!.type)
             val short = "." + text.drop(8).trimEnd('=')

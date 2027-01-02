@@ -394,6 +394,33 @@ class EngineTest {
     }
 
     @Test
+    fun `a message of a type that only newer versions read is hidden and changes nothing`() {
+        discord.setMembers(listOf(ALICE, BOB))
+        val alice = discord.addDevice(ALICE)
+        val bob = discord.addDevice(BOB)
+        discord.connect(alice, bob)
+        discord.startGroup(alice, bob)
+        val roles = toText(concat(header(Type.ROLES), createRandom("roles")(1241)))
+        assertNotEquals(roles, shorten(roles))
+        for (channelId in listOf(GROUP, dm)) {
+            for (text in listOf(roles, shorten(roles))) {
+                assertTrue(isHidden(text))
+                fun getState() = toHex(writeChat(bob.getRecord(channelId).copy(cursor = null, active = null))) + bob.events + bob.errors
+                discord.say(alice, channelId, "x")
+                discord.pass()
+                val before = getState()
+                val count = discord.channels[channelId]!!.log.size
+                val message = discord.send(channelId, ALICE, text)
+                discord.pass()
+                assertEquals(before, getState())
+                assertEquals(count + 1, discord.channels[channelId]!!.log.size)
+                assertEquals("HIDDEN", discord.see(bob, channelId, message))
+                assertEquals("after that", discord.see(bob, channelId, discord.say(alice, channelId, "after that")))
+            }
+        }
+    }
+
+    @Test
     fun `a stopped engine doesn't save`() {
         val alice = discord.addDevice(ALICE)
         discord.connect(alice, discord.addDevice(BOB))

@@ -10,7 +10,7 @@ val MAGIC_TEXT = toBase64(MAGIC)
 private val SHORT = Pattern.compile("\\.([A-Za-z0-9+/]+)(==)?")
 
 /** Only their length can be checked, so a long word or a path could look like one. Nobody ends those with [MARK] */
-private val MARKED_TYPES = listOf(Type.REQUEST, Type.GROUP_HISTORY, Type.DEVICES)
+private val MARKED_TYPES = listOf(Type.REQUEST, Type.GROUP_HISTORY, Type.ROLES, Type.DEVICES)
 private const val MARK = "=="
 
 private val PAIR_TYPES = listOf(Type.INIT, Type.REPLY, Type.CONFIRM, Type.REQUEST, Type.DEVICES)
@@ -57,6 +57,7 @@ private fun isComplete(bytes: ByteArray, types: List<Int>? = null): Boolean {
             reader.bytes(tags * 8)
             tags < 20 && isComplete(reader.rest(), listOf(Type.INIT))
         }
+        Type.ROLES -> size == 1241
         Type.DEVICES -> size in 29..29 + 23 * 60 && (size - 29) % 60 == 0
         else -> false
     }
