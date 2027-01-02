@@ -91,6 +91,8 @@ class Promise<T>(private val executor: Executor) {
 class Promises(private val executor: Executor) {
     val done: Promise<Unit> = Promise<Unit>(executor).apply { resolve(run { }) }
 
+    fun <T> create() = Promise<T>(executor)
+
     fun <T> resolved(value: T) = Promise<T>(executor).apply { resolve(value) }
 
     fun <T> rejected(error: Throwable) = Promise<T>(executor).apply { reject(error) }

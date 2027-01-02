@@ -13,8 +13,10 @@ import com.github.secretnarwhal.securechats.protocol.GroupState
 import com.github.secretnarwhal.securechats.protocol.PASSWORD_ONLY
 import com.github.secretnarwhal.securechats.protocol.PLAIN
 import com.github.secretnarwhal.securechats.protocol.Promise
+import com.github.secretnarwhal.securechats.protocol.Promises
 import com.github.secretnarwhal.securechats.protocol.RawMessage
 import com.github.secretnarwhal.securechats.protocol.ReadResult
+import com.github.secretnarwhal.securechats.protocol.Sender
 import com.github.secretnarwhal.securechats.protocol.getLabel
 import com.github.secretnarwhal.securechats.protocol.getNotes
 import com.github.secretnarwhal.securechats.protocol.getProblem
@@ -76,6 +78,9 @@ class Chats(
 
     private val executor = ScheduledThreadPoolExecutor(1, ThreadPoolExecutor.DiscardPolicy())
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
+
+    val promises = Promises(executor)
+    val sender = Sender(promises, ::wait)
     private val notices = Notices(logger, openChat)
 
     @Volatile private var loaded: Loaded? = null
@@ -278,14 +283,14 @@ class Chats(
     // Sending
 
     /** What is wrong already before a message is sent, so that it can stay in the text box. [prepare] decides */
-    fun getSendProblem(channelId: Long, text: String): String? {
+    fun getSendProblem(channelId: Long, text: String, isEdit: Boolean): String? {
         if (isPublic(channelId)) return null
         val current = current
         if (current == null) {
             load()
             return NO_KEYS
         }
-        return current.outbox.getProblem(channelId, text)
+        return current.outbox.getProblem(channelId, text, isEdit)
     }
 
     fun prepare(draft: Draft): Promise<Outgoing> {
@@ -299,9 +304,13 @@ class Chats(
     /** Discord sends what was left over right after its start, and deletes it if that fails */
     private fun waitForKeys(checks: Int): Promise<Loaded> {
         if (getMyId() != 0L || checks == 0) return load().recover { throw RefusedException(NO_KEYS, it) }
-        val later = Promise<Unit>(executor)
-        executor.schedule({ later.resolve(run { }) }, LOGIN_DELAY_MS, TimeUnit.MILLISECONDS)
-        return later.then { waitForKeys(checks - 1) }
+        return wait(LOGIN_DELAY_MS).then { waitForKeys(checks - 1) }
+    }
+
+    private fun wait(ms: Long): Promise<Unit> {
+        val result = promises.create<Unit>()
+        executor.schedule({ result.resolve(run { }) }, ms, TimeUnit.MILLISECONDS)
+        return result
     }
 
     /** Whether this may leave the phone */

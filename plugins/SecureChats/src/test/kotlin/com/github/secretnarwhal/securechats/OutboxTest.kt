@@ -59,6 +59,18 @@ class OutboxTest {
     private fun Outbox.prepareNow(text: String, editedId: Long = 0, wasEncrypted: Boolean = false) =
         discord.await(prepare(Draft(dm, text, editedId = editedId, wasEncrypted = wasEncrypted)), 30_000)
 
+    /** Everything that is sent for one text */
+    private fun Outbox.prepareAll(text: String): List<Outgoing> {
+        val parts = ArrayList<Outgoing>()
+        var left: String? = text
+        while (left != null) {
+            val draft = Draft(dm, left, wasEncrypted = parts.isNotEmpty(), canSplit = true)
+            parts += discord.await(prepare(draft), 30_000)
+            left = parts.last().rest
+        }
+        return parts
+    }
+
     private fun refuse(task: () -> Unit) = assertThrows(RefusedException::class.java) { task() }.message
 
     @Test
@@ -178,6 +190,29 @@ class OutboxTest {
     }
 
     @Test
+    fun `long texts are sent in parts, and the rest is never sent without encryption`() {
+        discord.connect(alice, bob)
+        val outbox = createOutbox(alice, hasPassword = true)
+        val text = List(600) { "word$it" }.joinToString(" ")
+        assertNull(outbox.getProblem(dm, text))
+        val parts = outbox.prepareAll(text)
+        assertEquals(4, parts.size)
+        assertEquals(text, parts.joinToString(" ") { bob.read(dm, discord.send(dm, ALICE, it.text), discord.now)!! })
+
+        // Failed messages that are sent again are never split, because a part could arrive twice
+        val resent = Draft(dm, PREFIX + text.reversed(), canSplit = true)
+        assertEquals(TOO_LONG, refuse { discord.await(outbox.prepare(resent), 30_000) })
+        assertNull(outbox.prepareAll(parts[0].text).single().rest)
+
+        isOff = true
+        assertEquals(PREFIX + text.reversed(), outbox.prepareAll(text).single().text)
+        val rest = discord.await(outbox.prepare(Draft(dm, text, wasEncrypted = true, canSplit = true)), 30_000)
+        assertNotNull(rest.key)
+        val stranger = Draft(discord.getDm(ALICE, CAROL), text, wasEncrypted = true, canSplit = true)
+        assertEquals(NO_KEYS, refuse { discord.await(outbox.prepare(stranger), 30_000) })
+    }
+
+    @Test
     fun `what can't be encrypted is refused`() {
         val outbox = createOutbox(alice)
         fun check(expected: String, text: String = "text") {
@@ -186,7 +221,9 @@ class OutboxTest {
         }
         discord.connect(alice, bob)
         assertNull(outbox.getProblem(dm, "text"))
-        check(TOO_LONG, "ä".repeat(MAX_TEXT_BYTES / 2 + 1))
+        val long = "ä".repeat(MAX_TEXT_BYTES / 2 + 1)
+        assertEquals(TOO_LONG, outbox.getProblem(dm, long, isEdit = true))
+        assertEquals(TOO_LONG, refuse { outbox.prepareNow(long, 5) })
         canEncrypt = false
         check(UNSUPPORTED)
         canEncrypt = true

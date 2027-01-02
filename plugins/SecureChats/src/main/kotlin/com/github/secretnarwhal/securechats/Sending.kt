@@ -25,6 +25,7 @@ import com.discord.utilities.messagesend.MessageResult
 import com.discord.utilities.rest.RestAPI
 import com.discord.widgets.chat.MessageManager
 import com.discord.widgets.chat.input.MessageDraftsRepo
+import com.github.secretnarwhal.securechats.protocol.Parts
 import com.github.secretnarwhal.securechats.protocol.Promise
 import com.github.secretnarwhal.securechats.protocol.parse
 import com.lytefast.flexinput.model.Attachment
@@ -37,6 +38,9 @@ import java.lang.reflect.Method
 import java.util.Collections
 
 private const val FAILED = "Not sent: this couldn't be encrypted"
+private const val UNANSWERED_PART = "Not sent completely: Discord didn't answer, so check what arrived"
+private const val FAILED_PART = "Not sent completely: tap the message that failed to send it again. This is for what comes after it"
+private const val REFUSED_PART = "Not sent completely: Discord refused a part of your message"
 private const val ATTACH_AGAIN = ". Attach the files again"
 private const val STICKERS = "Stickers can't be encrypted. Discord can see them."
 private val LONG = Long::class.javaPrimitiveType!!
@@ -49,7 +53,14 @@ class Sending(
     private val logger: Logger,
     private val openChat: (channelId: Long) -> Unit,
 ) {
-    private class Ready(val text: String, val attachments: List<Attachment<*>>)
+    /** [original] is what the user gets back if this can't be sent, with everything that comes after it */
+    private class Ready(
+        val original: String,
+        val isFirst: Boolean,
+        val text: String,
+        val attachments: List<Attachment<*>>,
+        val rest: String?,
+    )
 
     private val withStickers = Collections.synchronizedSet(HashSet<Long>())
 
@@ -169,25 +180,108 @@ class Sending(
         val attachments = (args[4] as List<Attachment<*>>?).orEmpty()
         if (!(args[5] as List<*>?).isNullOrEmpty() && chats.isEncrypting(channelId) && withStickers.add(channelId)) Utils.showToast(STICKERS)
 
+        // It stays encrypted if encryption is turned off while it waits
+        val mustEncrypt = chats.isEncrypting(channelId)
         return Observable.o({ emitter ->
-            prepare(Draft(channelId, content, attachments.isNotEmpty()), attachments).whenDone({ ready ->
-                Utils.mainThread.post {
-                    try {
-                        args[2] = ready.text
-                        if (attachments.isNotEmpty()) args[4] = ready.attachments
-                        @Suppress("UNCHECKED_CAST")
-                        val sent = XposedBridge.invokeOriginalMethod(method, store, args) as Observable<MessageResult>
-                        sent.subscribe(RxUtils.createActionSubscriber({ emitter.onNext(it) }, { emitter.onError(it) }, { emitter.onCompleted() }))
-                    } catch (e: Throwable) {
-                        refuseMessage(args, content, attachments.isNotEmpty(), e)
-                        emitter.onError(e)
-                    }
-                }
-            }, { error ->
-                refuseMessage(args, content, attachments.isNotEmpty(), error)
-                emitter.onError(error)
-            })
+            val parts = MessageParts(method, store, args, attachments, mustEncrypt, emitter)
+            chats.sender.send(channelId, content, parts).whenDone({ }, { emitter.onError(it) })
         }, Emitter.BackpressureMode.k)
+    }
+
+    /** One message of the user, which can be too long for one of Discord */
+    private inner class MessageParts(
+        private val method: Method,
+        private val store: Any,
+        private val args: Array<Any?>,
+        private val attachments: List<Attachment<*>>,
+        private val mustEncrypt: Boolean,
+        private val emitter: Emitter<MessageResult>,
+    ) : Parts<Ready> {
+        private val channelId = args[0] as Long
+
+        /** A failed message that is sent again stays in the chat, so it is never split */
+        private val isNew = args[13] == null
+
+        /** Discord's answer to the part that was sent last */
+        @Volatile private var result: MessageResult? = null
+
+        /** Whether the part that was sent last never got to Discord */
+        @Volatile private var hasFailed = false
+
+        override fun prepare(text: String, isFirst: Boolean): Promise<Ready> {
+            val draft = Draft(channelId, text, attachments.isNotEmpty(), wasEncrypted = mustEncrypt || !isFirst, canSplit = isNew)
+            val ready = chats.prepare(draft).then { outgoing ->
+                chats.inBackground {
+                    // The files always have the same key as the text
+                    val key = outgoing.key
+                    val sealed = if (key == null || outgoing.rest != null) attachments else files.encrypt(channelId, attachments, key)
+                    Ready(text, isFirst, outgoing.text, sealed, outgoing.rest)
+                }
+            }
+            return ready.recover { error ->
+                refuse(text, isFirst, error)
+                throw error
+            }
+        }
+
+        override fun getRest(prepared: Ready) = prepared.rest
+
+        override fun post(prepared: Ready, isFirst: Boolean, isLast: Boolean): Promise<Boolean> {
+            val answer = chats.promises.create<Boolean>()
+            result = null
+            Utils.mainThread.post {
+                try {
+                    val sent = XposedBridge.invokeOriginalMethod(method, store, getArgs(prepared, isLast))
+                    @Suppress("UNCHECKED_CAST")
+                    (sent as Observable<MessageResult>).subscribe(
+                        RxUtils.createActionSubscriber({
+                            result = it
+                            if (isLast) emitter.onNext(it)
+                            answer.resolve(it is MessageResult.Success)
+                        }, { answer.reject(it) }, {
+                            if (isLast) emitter.onCompleted()
+                            answer.resolve(false)
+                        }),
+                    )
+                } catch (e: Throwable) {
+                    hasFailed = true
+                    if (isLast) refuse(prepared.original, isFirst, e)
+                    answer.reject(e)
+                }
+            }
+            return answer
+        }
+
+        /** A reply, stickers and the like belong to the first part, and files to the last one */
+        private fun getArgs(ready: Ready, isLast: Boolean): Array<Any?> {
+            val next = args.clone()
+            next[2] = ready.text
+            if (!isLast) next[4] = null else if (attachments.isNotEmpty()) next[4] = ready.attachments
+            if (!ready.isFirst) {
+                next[5] = Collections.emptyList<Any>()
+                for (i in 6..10) next[i] = null
+            }
+            return next
+        }
+
+        /** Discord keeps most messages that failed in the chat, where they can be sent again. Nothing may be sent twice */
+        override fun giveBack(prepared: Ready, text: String, rest: String, isUnanswered: Boolean): Throwable {
+            val result = result
+            val isGone = hasFailed || result is MessageResult.ValidationError || result is MessageResult.UserCancelled ||
+                result is MessageResult.NoValidContent
+            val error = RefusedException(if (isGone) REFUSED_PART else if (isUnanswered || result == null) UNANSWERED_PART else FAILED_PART)
+            refuse(if (isGone) text else rest, isGone && prepared.isFirst, error)
+            return error
+        }
+
+        /** The text box is empty already when this happens. Discord doesn't keep the files */
+        private fun refuse(text: String, hasReply: Boolean, error: Throwable) {
+            val mustAttach = isNew && attachments.isNotEmpty() && (error as? RefusedException)?.isAboutFiles != true
+            refuse(channelId, error, if (mustAttach) ATTACH_AGAIN else "")
+            if (!isNew) return
+            giveBack(channelId, text)
+            if (hasReply) giveBackReply(channelId, args[6] as MessageReference?, args[7] as MessageAllowedMentions?)
+        }
     }
 
     /** Discord deletes a failed message before it sends it again, so it has to be put back if it can't be sent */
@@ -224,26 +318,6 @@ class Sending(
         } catch (e: Throwable) {
             logger.error("A message that wasn't sent couldn't be kept", e)
         }
-    }
-
-    /** The files always have the same key as the text */
-    private fun prepare(draft: Draft, attachments: List<Attachment<*>>): Promise<Ready> = chats.prepare(draft).then { outgoing ->
-        chats.inBackground {
-            val key = outgoing.key
-            Ready(outgoing.text, if (key == null) attachments else files.encrypt(draft.channelId, attachments, key))
-        }
-    }
-
-    /** The text box is empty already when this happens. Discord doesn't keep the files */
-    private fun refuseMessage(args: Array<Any?>, content: String, hasFiles: Boolean, error: Throwable) {
-        val channelId = args[0] as Long
-        // A failed message that is sent again stays in the chat
-        val isNew = args[13] == null
-        val mustAttach = isNew && hasFiles && (error as? RefusedException)?.isAboutFiles != true
-        refuse(channelId, error, if (mustAttach) ATTACH_AGAIN else "")
-        if (!isNew) return
-        giveBack(channelId, content)
-        giveBackReply(channelId, args[6] as MessageReference?, args[7] as MessageAllowedMentions?)
     }
 
     private fun refuse(channelId: Long, error: Throwable, hint: String = "") {
@@ -351,12 +425,12 @@ class Sending(
         val edit = MessageManager::class.java
             .getDeclaredMethod("editMessage", LONG, LONG, String::class.java, Function2::class.java, Int::class.javaObjectType)
         patcher.last(edit) { param ->
-            refuseOnFailure(param, { false }) { checkInput(param.args[1] as Long, param.args[2] as String? ?: "") }
+            refuseOnFailure(param, { false }) { checkInput(param.args[1] as Long, param.args[2] as String? ?: "", true) }
         }
     }
 
-    private fun checkInput(channelId: Long, text: String) {
-        val problem = chats.getSendProblem(channelId, text) ?: return
+    private fun checkInput(channelId: Long, text: String, isEdit: Boolean = false) {
+        val problem = chats.getSendProblem(channelId, text, isEdit) ?: return
         if (needsMenu(problem)) openChat(channelId)
         throw RefusedException(problem)
     }
