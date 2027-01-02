@@ -77,7 +77,7 @@ class EncryptDMs : Plugin() {
             throw BlockedException("Attachments can't be encrypted. Remove them, or turn encryption off with /encrypt")
         }
         // Stickers have no text.
-        if (content.isBlank()) return content
+        if (isEmptyText(content)) return content
 
         val key = keys.key(channelId)
         // Resent messages, and messages that already went through an earlier hook.
@@ -85,9 +85,12 @@ class EncryptDMs : Plugin() {
         return Crypto.encrypt(content, key)
     }
 
+    // isBlank() fails, because Discord has its own version of the ranges that it uses
+    private fun isEmptyText(content: String) = content.all { it.isWhitespace() }
+
     private fun encryptEdit(channelId: Long, messageId: Long, content: String): String {
         if (keys.isEnabled(channelId)) return encryptOutgoing(channelId, content)
-        if (content.isBlank()) return content
+        if (isEmptyText(content)) return content
         // The edit box shows the decrypted text, so an encrypted message has to stay
         // encrypted even if encryption was turned off since.
         val original = StoreStream.getMessages().getMessage(channelId, messageId)?.content
