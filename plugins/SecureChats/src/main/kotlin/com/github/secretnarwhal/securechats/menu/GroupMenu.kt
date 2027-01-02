@@ -85,6 +85,7 @@ class GroupMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> U
         title("Secure chat: ${getChatName(channelId)}")
         summary(status.title, status.text, status.tone, view.state == GroupState.NONE)
         if (chats.isDamaged(channelId)) body(DAMAGED_TEXT)
+        showLostLink()
         when (status.action) {
             GroupAction.START -> action("Encrypt this group") { engine.start(channelId) }
             GroupAction.ASK -> action("Ask to be let in") { engine.askToJoin(channelId) }

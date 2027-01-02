@@ -217,6 +217,15 @@ class FakeDiscord : Executor {
         KotlinDevice(this, userId, name).also { devices.add(it) }
 }
 
+/** In place of the memory */
+interface Storage {
+    fun load(): kotlin.Pair<Account, Map<Long, ChatRecord>>
+
+    fun saveChat(channelId: Long, chat: ChatRecord)
+
+    fun saveAccount(account: Account)
+}
+
 class KotlinDevice(val discord: FakeDiscord, override val userId: Long, name: String) : Device, Platform {
     override var isOnline = true
     override var hides: (RawMessage) -> Boolean = { false }
@@ -237,11 +246,16 @@ class KotlinDevice(val discord: FakeDiscord, override val userId: Long, name: St
     var closedDmWith: Long? = null
     var isOff = false
     var mustAsk = false
+    var storage: Storage? = null
 
     var engine = open()
         private set
 
-    private fun open() = Engine(this, userId, readAccount(savedAccount, userId), disk.mapValues { readChat(it.value, userId) })
+    private fun open(): Engine {
+        val (account, chats) = storage?.load()
+            ?: (readAccount(savedAccount, userId) to disk.mapValues { readChat(it.value, userId) })
+        return Engine(this, userId, account, chats)
+    }
 
     fun restart(): Promise<Unit> {
         engine.stop()
@@ -255,11 +269,12 @@ class KotlinDevice(val discord: FakeDiscord, override val userId: Long, name: St
 
     override fun saveChat(channelId: Long, chat: ChatRecord) = promises.start {
         onSave(chat)
-        disk[channelId] = writeChat(chat)
+        storage?.saveChat(channelId, chat) ?: disk.set(channelId, writeChat(chat))
         promises.done
     }
 
     override fun saveAccount(account: Account) = promises.start {
+        storage?.saveAccount(account)
         savedAccount = writeAccount(account)
         promises.done
     }

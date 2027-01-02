@@ -945,3 +945,44 @@ fun restoreBackup(state: DmState, entries: List<Entry>, time: Long, now: Long): 
     if (result.state.session === state.session) return result
     return Result(result.state.copy(isVerified = false, isRestored = true), result.events)
 }
+
+/** All keys that the devices of the user could be using now */
+fun getKeyIds(state: DmState?): List<String>? {
+    val session = state?.session ?: return null
+    return (listOf(session, state.ready?.session) + state.replies.values.map { it.session }).filterNotNull().map { it.keyId }
+}
+
+// See recover
+
+/** Whether this has nothing newer than [older], which also means that the user didn't decide about a key in the meantime */
+fun canGoOn(newer: DmState, older: DmState) = newer.session == null && newer.pending == null && newer.ready == null &&
+    newer.approval == null && newer.replies.isEmpty() && newer.offer !is Offer.WithSession &&
+    newer.history.all { key ->
+        if (key.isRevoked) older.history.any { it.keyId == key.keyId && it.isRevoked } else findKey(older, key.keyId, 0) != null
+    }
+
+fun goOn(newer: DmState, older: DmState): DmState {
+    // These are handled again, because now there may be a key that they would replace
+    val open = listOfNotNull(newer.unanswered?.hash, (newer.offer as? Offer.New)?.hash)
+    fun add(hashes: List<String>, added: List<String>) = (hashes + added.filter { it !in open }).distinct().takeLast(MAX_SEEN)
+    return older.copy(
+        isSecure = older.isSecure || newer.isSecure,
+        seen = add(older.seen, newer.seen),
+        open = add(older.open, newer.open),
+    )
+}
+
+fun addOlderKeys(newer: DmState, older: DmState, now: Long): DmState {
+    val isReplaced = newer.session != null
+    val last = older.session?.let { toOld(it, older.previous, if (isReplaced) newer.since else now, isReplaced) }
+    val unused = listOfNotNull((older.offer as? Offer.WithSession)?.session, older.ready?.session) +
+        older.replies.values.map { it.session }
+    val missing = (older.history + listOfNotNull(last) + unused.map { toOld(it, NO_KEY_ID, 0, false) })
+        .distinctBy { it.keyId }
+        .filter { findKey(newer, it.keyId, 0) == null }
+    return newer.copy(
+        isSecure = older.isSecure || newer.isSecure,
+        history = (missing + newer.history).sortedWith { a, b -> a.until.compareTo(b.until) },
+        seen = (older.seen + newer.seen).distinct().takeLast(MAX_SEEN),
+    )
+}

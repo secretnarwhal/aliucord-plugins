@@ -986,3 +986,51 @@ fun addSharedKeys(group: GroupChat, keys: List<GroupKey>): GroupChat {
     }
     return if (room > 0) addGroupKeys(group, missing.takeLast(room)) else group
 }
+
+// See recover
+
+/** Whether this has nothing newer than [older]. Without a key or a decision of the user, at most the same list was found in the chat */
+fun canGoOn(newer: GroupChat, older: GroupChat): Boolean {
+    val newest = getNewest(newer)
+    // The user left a chat, or asked to be let in again
+    val hasLeft = newer.others.any { it.message == null } || newer.keys.any { it.keyId == newest?.keyId && it.until != 0L }
+    return !hasLeft && newer.current == null && newer.made.isEmpty() && newer.linked == null && newer.importedUntil == null &&
+        newer.join == null && newer.changes.isEmpty() && newer.restart == null && newer.decidedIds.isEmpty() &&
+        !mustChoose(newer) && newer.asked.values.none { it.isIgnored } && newer.pairs.values.all { canGoOn(it.dm, DmState()) } &&
+        (getList(newer) == null || newest != null && newest.keyId == getNewest(older)?.keyId)
+}
+
+/** The keys that have no end yet were used [until] then, or maybe still are if it's 0 */
+private fun addReadOnly(group: GroupChat, keys: List<GroupKey>, until: Long): GroupChat {
+    val own = listOfNotNull(group.current) + group.made
+    return addGroupKeys(
+        group,
+        keys.filter { key -> own.none { it.keyId == key.keyId } }.map {
+            if (it.until != 0L || it.keyId == group.next?.keyId) it else it.copy(until = until)
+        },
+    )
+}
+
+fun goOn(newer: GroupChat, older: GroupChat): GroupChat {
+    val pairs = older.pairs.mapValues { (memberId, pair) ->
+        val dm = newer.pairs[memberId]?.let { goOn(it.dm, pair.dm) } ?: pair.dm
+        // The user may have unlinked a device, and that has the keys from before
+        pair.copy(dm = dm, unsafe = if (newer.isStale) getKeyIds(dm) else pair.unsafe)
+    }
+    return addReadOnly(older, newer.keys, if (older.current != null) older.since else 0).copy(
+        pairs = newer.pairs + pairs,
+        isSecure = older.isSecure || newer.isSecure,
+        isStale = older.isStale || newer.isStale,
+    )
+}
+
+fun addOlderKeys(newer: GroupChat, older: GroupChat): GroupChat {
+    val hasList = getList(newer) != null
+    val until = if (newer.current != null) newer.since else newer.next?.time?.takeIf { hasList } ?: 0
+    val unfinished = (older.made + listOfNotNull(older.current)).map { toReadOnly(it, 0) }
+    return addReadOnly(newer, older.keys + unfinished, until).copy(
+        isSecure = older.isSecure || newer.isSecure,
+        // Without a list the chat is still looked for, and that needs all of its keys
+        seen = if (hasList) (older.seen + newer.seen).distinct().takeLast(MAX_SEEN) else newer.seen,
+    )
+}

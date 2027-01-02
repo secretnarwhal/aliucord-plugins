@@ -1,8 +1,6 @@
 package com.github.secretnarwhal.securechats
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import com.aliucord.Logger
 import com.github.secretnarwhal.securechats.protocol.Account
 import com.github.secretnarwhal.securechats.protocol.ChatRecord
@@ -10,56 +8,73 @@ import com.github.secretnarwhal.securechats.protocol.NONCE_BYTES
 import com.github.secretnarwhal.securechats.protocol.ProtocolException
 import com.github.secretnarwhal.securechats.protocol.Reader
 import com.github.secretnarwhal.securechats.protocol.TAG_BYTES
+import com.github.secretnarwhal.securechats.protocol.checkLinkKey
 import com.github.secretnarwhal.securechats.protocol.concat
 import com.github.secretnarwhal.securechats.protocol.id
+import com.github.secretnarwhal.securechats.protocol.isEqual
 import com.github.secretnarwhal.securechats.protocol.readAccount
 import com.github.secretnarwhal.securechats.protocol.readChat
+import com.github.secretnarwhal.securechats.protocol.recover
 import com.github.secretnarwhal.securechats.protocol.uint
 import com.github.secretnarwhal.securechats.protocol.writeAccount
 import com.github.secretnarwhal.securechats.protocol.writeChat
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.security.KeyStore
 import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-private const val PROVIDER = "AndroidKeyStore"
-private const val ALIAS = "SecureChats"
 private const val CHAT = ".chat"
 private const val ACCOUNT = "account"
 
-/** Of version 1.1 */
+/** Has a file of its own, so that it is only written when it changes. What can't be read stays as it is until then */
 private const val LINK_KEY = "link"
 private const val OFF = "off"
 
-/** What is left of a damaged file once the chat has a new one. Its chat has to stay known, so that nothing is sent unencrypted */
+/**
+ * Files of chats that couldn't be read when the chat was saved again. They are tried again each time, because maybe the Keystore
+ * only failed for a moment. There can be several: "1.bad" is older than "1.1.bad", and "1.chat" is the newest one
+ */
 private const val ASIDE = ".bad"
 
-/** [damaged] are chats whose keys can't be read anymore */
-class SavedKeys(val chats: Map<Long, ChatRecord>, val account: Account, val off: Set<Long>, val damaged: Set<Long>)
+private fun getAsideNumber(name: String) = name.removeSuffix(ASIDE).substringAfter('.', "").toIntOrNull() ?: 0
 
-/**
- * The keys of an account, in files that only Discord can read and that aren't part of Android's backups.
- * They are encrypted with a key that never leaves the phone's Keystore.
- */
-class KeyFiles(context: Context, private val userId: Long, private val logger: Logger) {
-    private val directory = File(context.noBackupFilesDir, "securechats/$userId")
+class SavedKeys(
+    val chats: Map<Long, ChatRecord>,
+    val account: Account,
+    val off: Set<Long>,
+    /** Chats with a file that can't be read. They have to stay known, so that nothing is sent unencrypted */
+    val damaged: Set<Long>,
+    /** The devices were linked, but the key for that can't be read */
+    val isLinkLost: Boolean,
+)
+
+/** The keys of an account, in files that only Discord can read and that aren't part of Android's backups */
+class KeyFiles(
+    private val directory: File,
+    private val userId: Long,
+    private val keystore: Keystore,
+    private val onError: (String, Exception) -> Unit,
+) {
+    constructor(context: Context, userId: Long, logger: Logger) :
+        this(File(context.noBackupFilesDir, "securechats/$userId"), userId, AndroidKeystore, { text, error -> logger.error(text, error) })
 
     /** Chats whose current file can't be read */
     private val unreadable = HashSet<Long>()
 
+    /** What is in its file */
+    private var savedLinkKey: ByteArray? = null
+
     /** Throws if the folder or the Keystore don't work, because nothing may be sent then. One damaged file only blocks its own chat */
     @Synchronized
     fun load(): SavedKeys {
-        val names = if (directory.exists()) directory.list() ?: throw IOException("The folder can't be read") else emptyArray()
-        val key = if (names.isEmpty()) null else getKey()
+        val names = list()
+        val key = if (names.isEmpty()) null else keystore.getKey()
         fun <T> tryRead(name: String, label: String, parse: (ByteArray) -> T): T? = try {
             if (name !in names || key == null) null else parse(read(name, label, key))
         } catch (e: Exception) {
-            logger.error("$name is damaged", e)
+            onError("$name is damaged", e)
             null
         }
 
@@ -68,34 +83,68 @@ class KeyFiles(context: Context, private val userId: Long, private val logger: L
         unreadable.clear()
         for (id in names.filter { it.endsWith(CHAT) || it.endsWith(ASIDE) }.mapNotNull { it.substringBefore('.').toLongOrNull() }.distinct()) {
             val name = "$id$CHAT"
-            val chat = tryRead(name, name) { readChat(it, userId) }
+            var chat = tryRead(name, name) { readChat(it, userId) }
             if (chat == null && name in names) unreadable += id
-            // Maybe the Keystore only failed for a moment when this was put aside
-            val older = if (chat?.isSecure == true) null else tryRead("$id$ASIDE", name) { readChat(it, userId) }
-            val best = older ?: chat
-            if (best != null) chats[id] = best
-            if (older == null && (chat == null || "$id$ASIDE" in names)) damaged += id
+            var isComplete = id !in unreadable
+            val asides = getAsides(id, names)
+            for (aside in asides.reversed()) {
+                val older = tryRead(aside, name) { readChat(it, userId) }
+                if (older == null) isComplete = false else chat = recover(chat, older, isComplete, System.currentTimeMillis())
+            }
+            if (chat != null) chats[id] = chat
+            if (!isComplete) damaged += id
+            if (isComplete && chat != null && asides.isNotEmpty()) finishRecovery(name, chat, asides)
         }
-        val account = tryRead(ACCOUNT, ACCOUNT) { readAccount(it, userId) } ?: Account(tryRead(LINK_KEY, LINK_KEY) { it })
-        return SavedKeys(chats, account, tryRead(OFF, OFF, ::readIds).orEmpty(), damaged)
+
+        val account = tryRead(ACCOUNT, ACCOUNT) { readAccount(it, userId) } ?: Account()
+        savedLinkKey = tryRead(LINK_KEY, LINK_KEY) { checkLinkKey(it) }
+        // Builds of 1.2 before its release had it in there
+        val linkKey = if (LINK_KEY in names) savedLinkKey else account.linkKey
+        return SavedKeys(
+            chats,
+            Account(linkKey, account.checked, account.searched),
+            tryRead(OFF, OFF, ::readIds).orEmpty(),
+            damaged,
+            LINK_KEY in names && linkKey == null,
+        )
+    }
+
+    private fun list() =
+        if (directory.exists()) directory.list() ?: throw IOException("The folder can't be read") else emptyArray()
+
+    /** The oldest one first */
+    private fun getAsides(channelId: Long, names: Array<String>) =
+        names.filter { it.endsWith(ASIDE) && it.substringBefore('.') == "$channelId" }.sortedBy { getAsideNumber(it) }
+
+    private fun finishRecovery(name: String, chat: ChatRecord, asides: List<String>) {
+        try {
+            write(name, writeChat(chat))
+            for (aside in asides) File(directory, aside).delete()
+        } catch (e: Exception) {
+            onError("$name couldn't be recovered yet", e)
+        }
     }
 
     @Synchronized
     fun saveChat(channelId: Long, chat: ChatRecord) {
         val name = "$channelId$CHAT"
         if (channelId in unreadable) {
-            val aside = File(directory, "$channelId$ASIDE")
-            if (!aside.exists() && !File(directory, name).renameTo(aside)) throw IOException("The damaged file couldn't be moved")
+            val last = getAsides(channelId, list()).lastOrNull()
+            val aside = if (last == null) "$channelId$ASIDE" else "$channelId.${getAsideNumber(last) + 1}$ASIDE"
+            if (!File(directory, name).renameTo(File(directory, aside))) throw IOException("The damaged file couldn't be moved")
             unreadable -= channelId
         }
         write(name, writeChat(chat))
     }
 
-    /** The old file has a key that may be replaced now */
     @Synchronized
     fun saveAccount(account: Account) {
-        write(ACCOUNT, writeAccount(account))
-        File(directory, LINK_KEY).delete()
+        val linkKey = account.linkKey
+        if (linkKey != null && !(savedLinkKey?.let { isEqual(it, linkKey) } ?: false)) {
+            write(LINK_KEY, linkKey)
+            savedLinkKey = linkKey
+        }
+        write(ACCOUNT, writeAccount(Account(null, account.checked, account.searched)))
     }
 
     fun saveOff(channelIds: Set<Long>) = write(OFF, concat(uint(channelIds.size.toLong(), 4), concat(channelIds.map { id(it) })))
@@ -117,7 +166,7 @@ class KeyFiles(context: Context, private val userId: Long, private val logger: L
 
     private fun write(name: String, bytes: ByteArray) {
         val sealed = cipher().run {
-            init(Cipher.ENCRYPT_MODE, getKey() ?: createKey())
+            init(Cipher.ENCRYPT_MODE, keystore.getKey() ?: keystore.createKey())
             updateAAD(getLabel(name))
             concat(iv, doFinal(bytes))
         }
@@ -134,22 +183,4 @@ class KeyFiles(context: Context, private val userId: Long, private val logger: L
     private fun getLabel(name: String) = "$userId/$name".toByteArray()
 
     private fun cipher() = Cipher.getInstance("AES/GCM/NoPadding")
-
-    private fun getKey() = KeyStore.getInstance(PROVIDER).run {
-        load(null)
-        getKey(ALIAS, null) as SecretKey?
-    }
-
-    private fun createKey(): SecretKey {
-        val purposes = KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        val spec = KeyGenParameterSpec.Builder(ALIAS, purposes)
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER).run {
-            init(spec)
-            generateKey()
-        }
-    }
 }

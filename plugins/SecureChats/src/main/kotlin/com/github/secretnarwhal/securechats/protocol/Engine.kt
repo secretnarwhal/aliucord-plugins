@@ -1866,7 +1866,8 @@ class Engine(
             promises.all(
                 records.keys.toList().map { channelId ->
                     enqueue(channelId) {
-                        if (getState(channelId).session != null) change(channelId) { copy(unsafe = getKeyIds(dm)) }
+                        // Without a key it is still saved that there was this, see recover
+                        if (recordOf(channelId).dm != null) change(channelId) { copy(unsafe = getKeyIds(dm).orEmpty()) }
                         if (recordOf(channelId).group != null) {
                             changeGroup(channelId) {
                                 copy(isStale = true, pairs = pairs.mapValues { (_, pair) -> pair.copy(unsafe = getKeyIds(pair.dm)) })
@@ -1877,11 +1878,6 @@ class Engine(
                 },
             )
         }.map { }
-    }
-
-    private fun getKeyIds(dm: DmState?): List<String>? {
-        val session = dm?.session ?: return null
-        return (listOf(session, dm.ready?.session) + dm.replies.values.map { it.session }).filterNotNull().map { it.keyId }
     }
 
     // What the app tells

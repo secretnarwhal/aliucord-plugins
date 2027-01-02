@@ -57,6 +57,7 @@ class Chats(
         val platform: DiscordPlatform,
         val files: KeyFiles,
         private val damaged: Set<Long>,
+        val isLinkLost: Boolean,
     ) {
         val outbox = Outbox(engine, executor, passwords, platform::isOff, ::isDamaged, { !isBroken })
 
@@ -93,6 +94,9 @@ class Chats(
     private val current get() = loaded?.takeIf { it.engine.userId == getMyId() }
 
     val engine get() = current?.engine
+
+    /** The user has to link the devices again if this doesn't end after a restart */
+    val isLinkLost get() = current?.let { it.isLinkLost && !it.engine.hasLinkKey } == true
 
     /** Otherwise only links to well-known sites have previews */
     var isEverySiteAllowed: Boolean
@@ -147,7 +151,7 @@ class Chats(
         val platform = DiscordPlatform(executor, files, saved.off, ::onEvent) { logger.error("A secure chat failed", it) }
         val engine = Engine(platform, userId, saved.account, saved.chats)
         engine.subscribe(::notifyListeners)
-        return Loaded(engine, platform, files, saved.damaged)
+        return Loaded(engine, platform, files, saved.damaged, saved.isLinkLost)
     }
 
     @Synchronized

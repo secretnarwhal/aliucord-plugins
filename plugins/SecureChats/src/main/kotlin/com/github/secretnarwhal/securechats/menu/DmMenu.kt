@@ -20,6 +20,7 @@ class DmMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> Unit
 
         title("Secure chat: $name")
         if (engine.isSecure(channelId)) showOffWarning()
+        showLostLink()
         when {
             state.offer != null -> showOffer(engine, state, state.offer, name)
             isFirstExchange || state.approval != null -> showWaiting(engine, state, name)

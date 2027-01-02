@@ -12,6 +12,9 @@ import com.github.secretnarwhal.securechats.protocol.getSafetyCode
 const val DAMAGED_TEXT =
     "The saved keys of this chat are damaged, so nothing is sent here. Start again with a new key, or restore a backup in the " +
         "plugin's settings. Without one, old messages can't be read on this phone."
+const val LINK_LOST_TEXT =
+    "The link with your computer can't be read, so this phone doesn't get new keys from there. Restart Discord to try again. If " +
+        "that doesn't help, link your computer again in the plugin's settings."
 private const val CODE_ROWS = 3
 
 /** 4 times 5 digits with a space */
@@ -49,6 +52,10 @@ abstract class Menu(
             running.remove(text)
             onChange()
         }
+    }
+
+    protected fun Views.showLostLink() {
+        if (chats.isLinkLost) body(LINK_LOST_TEXT)
     }
 
     protected fun Views.showOffWarning() {

@@ -12,6 +12,7 @@ import com.aliucord.fragments.ConfirmDialog
 import com.aliucord.fragments.InputDialog
 import com.aliucord.utils.DimenUtils
 import com.github.secretnarwhal.securechats.menu.ButtonStyle
+import com.github.secretnarwhal.securechats.menu.LINK_LOST_TEXT
 import com.github.secretnarwhal.securechats.menu.Views
 import com.github.secretnarwhal.securechats.protocol.Engine
 import com.github.secretnarwhal.securechats.protocol.ProtocolException
@@ -79,6 +80,7 @@ class SettingsPage(private val chats: Chats, private val files: Files, private v
             views.body(if (chats.hasFailed) "Your keys couldn't be loaded. Restart Discord to try again." else "Loading…")
             return
         }
+        if (chats.isLinkLost) views.body(LINK_LOST_TEXT)
         views.body("Scan codes on your computer to use the same secure chats on both")
         views.button("Link with computer") { scan() }
         views.body("A file with all your keys, in case you lose your devices")

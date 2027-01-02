@@ -9,6 +9,7 @@ aliucord {
         * People who install SecureChats later ask to join by themselves, and everybody who is in can let them in
         * A new menu shows who can read a group. Members can be let in, removed and verified there
         * A button at the top of DMs and groups, with a bubble if somebody waits for your answer
+        * Old messages are readable again after the saved keys of a chat couldn't be read for a while
 
         # 1.1.0
         * Links in secure chats have previews. The settings can allow every site, otherwise only well-known ones have them
