@@ -1,9 +1,18 @@
-version = "1.2.2"
+version = "1.2.3"
 description = "End-to-end encrypted DMs and group DMs. The keys never leave your devices."
 
 aliucord {
     changelog.set(
         """
+        # 1.2.3
+        * People without SecureChats see a phrase like "Encrypted message" instead of long random letters. Discord may cut off what is hidden in there, so each message is compared with what arrived and repaired if needed
+        * Choose your own phrases and emojis under "What others see" in the menu or the settings, and shuffle them if you like
+        * What can't be hidden in a phrase starts with a dot now and is a bit shorter. Everybody in a chat needs this version, or the newest one on desktop or Valenced, to read those messages. Messages that an older version missed since January 2 are read after the update
+        * "See details" isn't shown anymore only because a message is from before you joined
+        * Files show a loading circle until they are decrypted. If one can't be loaded, tap it to try again
+        * Big files say that you can tap them to open them
+        * Pictures and videos that can't be shown are never an empty box. You can save them instead
+
         # 1.2.2
         * Long texts are split into several messages
         * Your text and files stay in the box until the keys of the chat are checked
