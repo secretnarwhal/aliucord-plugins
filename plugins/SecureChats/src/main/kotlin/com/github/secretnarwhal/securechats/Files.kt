@@ -26,6 +26,7 @@ import com.github.secretnarwhal.securechats.protocol.MessageKey
 import com.github.secretnarwhal.securechats.protocol.WRONG_TIME_MS
 import com.github.secretnarwhal.securechats.protocol.concat
 import com.github.secretnarwhal.securechats.protocol.getLabel
+import com.github.secretnarwhal.securechats.protocol.getNotes
 import com.github.secretnarwhal.securechats.protocol.openFile
 import com.github.secretnarwhal.securechats.protocol.readFileHeader
 import com.github.secretnarwhal.securechats.protocol.sealFile
@@ -266,15 +267,8 @@ class Files(
             .with("width", media?.width)
             .with("height", media?.height)
         val isWrongTime = abs(time - content.time) > WRONG_TIME_MS
-        val label = getLabel(
-            found.epoch,
-            content.time,
-            found.isOutdated,
-            isWrongTime,
-            sharedBy = found.sharedBy,
-            getName = ::getUserName,
-        )
-        return Opened(shown, label, file, name)
+        val notes = getNotes(content.time, found.isOutdated, isWrongTime, sharedBy = found.sharedBy, getName = ::getUserName)
+        return Opened(shown, getLabel(notes), file, name)
     }
 
     // Saving

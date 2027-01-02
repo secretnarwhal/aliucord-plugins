@@ -16,6 +16,7 @@ import com.github.secretnarwhal.securechats.protocol.Promise
 import com.github.secretnarwhal.securechats.protocol.RawMessage
 import com.github.secretnarwhal.securechats.protocol.ReadResult
 import com.github.secretnarwhal.securechats.protocol.getLabel
+import com.github.secretnarwhal.securechats.protocol.getNotes
 import com.github.secretnarwhal.securechats.protocol.getProblem
 import com.github.secretnarwhal.securechats.protocol.needsAnswer
 import com.github.secretnarwhal.securechats.protocol.parse
@@ -335,7 +336,7 @@ class Chats(
     }
 
     private fun getTextLabel(result: ReadResult.Text) =
-        getLabel(result.epoch, result.time, result.isOutdated, result.isWrongTime, result.isCopy, result.sharedBy, ::getUserName)
+        getLabel(getNotes(result.time, result.isOutdated, result.isWrongTime, result.isCopy, result.sharedBy, ::getUserName))
 
     private fun getPlainLabel(message: Message): String? {
         if (message.type != USER_MESSAGE && message.type != REPLY) return null

@@ -64,23 +64,23 @@ fun getProblem(problem: Problem) = when (problem) {
     Problem.HIDDEN -> "Part of a key exchange, with a text that others can see"
 }
 
-/** What is shown under a message or file of a secure chat */
-fun getLabel(
-    epoch: Long,
+/** What the user should know before trusting a message or file of a secure chat. Usually nothing */
+fun getNotes(
     time: Long,
     isOutdated: Boolean,
     isWrongTime: Boolean,
     isCopy: Boolean = false,
     sharedBy: Long? = null,
     getName: (Long) -> String,
-): String {
-    val parts = arrayListOf("Encrypted with key $epoch")
-    if (isOutdated) parts.add("Old key: somebody who stole it could have written this")
-    if (isWrongTime) parts.add("Written on ${DateFormat.getDateTimeInstance().format(Date(time))}")
-    if (sharedBy != null) parts.add("Shared by ${if (sharedBy == 0L) "somebody in this group" else getName(sharedBy)}")
-    if (isCopy) parts.add("Copy of an earlier message")
-    return parts.joinToString(" · ")
-}
+): List<String> = listOfNotNull(
+    if (isOutdated) "Old key: somebody who stole it could have written this" else null,
+    if (isWrongTime) "Written on ${DateFormat.getDateTimeInstance().format(Date(time))}" else null,
+    sharedBy?.let { "Shared by ${if (it == 0L) "somebody in this group" else getName(it)}" },
+    if (isCopy) "Copy of an earlier message" else null,
+)
+
+/** What is shown under a message or file of a secure chat */
+fun getLabel(notes: List<String>) = (listOf("Encrypted") + notes).joinToString(" · ")
 
 /** How something is colored. It always has an icon and a text too */
 enum class Tone { GOOD, WAITING, QUESTION, WARNING, MUTED }
