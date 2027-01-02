@@ -13,6 +13,9 @@ import java.util.UUID
 private const val MAX_PIXELS = 2048
 private const val JPEG_QUALITY = 90
 
+/** Enough to know whether a picture can be drawn */
+private const val CHECK_PIXELS = 256
+
 /** The types that Discord can show. It knows them by their extension */
 val IMAGE_TYPES = mapOf("image/png" to "png", "image/jpeg" to "jpg", "image/gif" to "gif", "image/webp" to "webp")
 val VIDEO_TYPES = mapOf("video/mp4" to "mp4", "video/webm" to "webm", "video/quicktime" to "mov")
@@ -37,14 +40,25 @@ fun preparePicture(file: File): Media? {
     if (width <= 0 || height <= 0) return null
     val degrees = getRotation(file)
     if (maxOf(width, height) <= MAX_PIXELS) {
+        // Discord would show an empty box
+        if (decode(file, maxOf(width, height) / CHECK_PIXELS) == null) return null
         return if (degrees % 180 == 0) Media(file, width, height) else Media(file, height, width)
     }
 
     var sample = 2
     while (maxOf(width, height) / sample > MAX_PIXELS) sample *= 2
-    val small = BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
+    val small = decode(file, sample) ?: return null
     val turned = Bitmap.createBitmap(small, 0, 0, small.width, small.height, Matrix().apply { postRotate(degrees.toFloat()) }, true)
     return savePicture(turned, file.parentFile!!)
+}
+
+private fun decode(file: File, sample: Int): Bitmap? =
+    BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+
+/** Returns null if Discord can't show a picture of it */
+fun prepareVideo(file: File): Media? = readVideo({ it.setDataSource(file.path) }) { retriever ->
+    val frame = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+    if (frame == null) null else retriever.getSize()?.let { Media(file, it.width, it.height) }
 }
 
 fun savePicture(bitmap: Bitmap, directory: File): Media {

@@ -94,6 +94,8 @@ class LinkPreviews(
 
     private fun find(link: String, isEverySiteAllowed: Boolean): Loaded? {
         val key = "$isEverySiteAllowed $link"
+        // Android can delete cached files at any time
+        if (loaded[key]?.preview?.picture?.file?.isFile == false) loaded.remove(key)
         val last = loaded[key]
         val canRetry = last?.failedAt != null && System.currentTimeMillis() - last.failedAt > FAILED_DELAY_MS
         if ((last == null || canRetry) && loading.add(key)) executor.execute { load(key, link, isEverySiteAllowed) }

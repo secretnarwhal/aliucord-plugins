@@ -276,7 +276,7 @@ class Files(
         val media = when {
             extension == null -> null
             videoType == null -> preparePicture(file)
-            else -> readVideo({ it.setDataSource(file.path) }) { it.getSize() }?.let { Media(file, it.width, it.height) }
+            else -> prepareVideo(file)
         }
         if (media == null && extension != null) {
             // Discord decides by the name whether it's a picture or video
