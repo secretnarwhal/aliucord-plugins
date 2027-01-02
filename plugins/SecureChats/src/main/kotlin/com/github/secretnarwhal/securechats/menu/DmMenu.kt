@@ -11,7 +11,13 @@ import com.github.secretnarwhal.securechats.protocol.Session
 import com.github.secretnarwhal.securechats.protocol.describeOffer
 
 /** The secure chat with one person */
-class DmMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> Unit) : Menu(chats, channelId, logger, onChange) {
+class DmMenu(
+    chats: Chats,
+    channelId: Long,
+    logger: Logger,
+    private val onPhrases: () -> Unit,
+    onChange: () -> Unit,
+) : Menu(chats, channelId, logger, onChange) {
     override fun show(views: Views, engine: Engine) = with(views) {
         val record = engine.getRecord(channelId)
         val state = record?.dm ?: DmState()
@@ -27,6 +33,7 @@ class DmMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> Unit
             state.session != null -> showSession(engine, state, state.session, name, record?.unsafe != null)
             else -> showStart(engine, state, name)
         }
+        if (engine.isSecure(channelId)) showPhrasesEntry(chats, onPhrases)
         if (engine.isSecure(channelId) || chats.isDamaged(channelId)) showTurnOff()
     }
 

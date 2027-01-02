@@ -11,7 +11,7 @@ const val DEFAULT_PHRASE = "Encrypted message"
 const val MAX_PHRASE = 100
 const val MAX_PHRASES = 50
 
-class PhraseSettings(
+data class PhraseSettings(
     /** Off if somebody with an old version can't read hidden messages */
     val isOn: Boolean = true,
     val phrases: List<String> = listOf(DEFAULT_PHRASE),

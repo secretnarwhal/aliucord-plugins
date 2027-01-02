@@ -35,7 +35,13 @@ import com.github.secretnarwhal.securechats.protocol.needsAnswer
 import com.github.secretnarwhal.securechats.protocol.sortMembers
 
 /** Who can read a group, and who wants to */
-class GroupMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> Unit) : Menu(chats, channelId, logger, onChange) {
+class GroupMenu(
+    chats: Chats,
+    channelId: Long,
+    logger: Logger,
+    private val onPhrases: () -> Unit,
+    onChange: () -> Unit,
+) : Menu(chats, channelId, logger, onChange) {
     private enum class PageKind { PERSON, LET_IN, REMOVE }
 
     private class Page(val kind: PageKind, val memberId: Long)
@@ -109,6 +115,10 @@ class GroupMenu(chats: Chats, channelId: Long, logger: Logger, onChange: () -> U
         section("Members")
         person(getMyId(), "${getUserName(getMyId())} (you)", describeMyself(view.state))
         for (member in sortMembers(others)) showMember(view, member)
+        if (view.state != GroupState.NONE) {
+            section("Your messages")
+            showPhrasesEntry(chats, onPhrases)
+        }
 
         if (view.hasChat && view.others.isNotEmpty() && !view.isSplit) showOtherSection(engine, view)
     }

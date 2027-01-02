@@ -14,12 +14,15 @@ import com.aliucord.utils.DimenUtils
 import com.github.secretnarwhal.securechats.menu.ButtonStyle
 import com.github.secretnarwhal.securechats.menu.LINK_LOST_TEXT
 import com.github.secretnarwhal.securechats.menu.Views
+import com.github.secretnarwhal.securechats.menu.openPhrases
+import com.github.secretnarwhal.securechats.menu.showPhrasesEntry
 import com.github.secretnarwhal.securechats.protocol.Engine
 import com.github.secretnarwhal.securechats.protocol.ProtocolException
 import com.github.secretnarwhal.securechats.protocol.QrProgress
 import com.github.secretnarwhal.securechats.protocol.Transfer
 import com.github.secretnarwhal.securechats.protocol.addQrCode
 import com.github.secretnarwhal.securechats.protocol.createBackup
+import com.github.secretnarwhal.securechats.protocol.describePhrases
 import com.github.secretnarwhal.securechats.protocol.openBackup
 import com.github.secretnarwhal.securechats.protocol.readQrTransfer
 import java.text.SimpleDateFormat
@@ -48,6 +51,8 @@ class SettingsPage(private val chats: Chats, private val files: Files, private v
                 "let people in, compare codes or answer a warning.",
         )
 
+        views.showPhrasesEntry(chats) { openPhrases(chats, parentFragmentManager) }
+
         views.title("Link previews")
         views.switch(
             "Link previews from every site",
@@ -62,7 +67,7 @@ class SettingsPage(private val chats: Chats, private val files: Files, private v
     }
 
     /** It is only drawn again if this changes, because that closes the keyboard */
-    private fun getState() = "${chats.hasFailed} ${chats.engine?.hasLinkKey}"
+    private fun getState() = "${chats.hasFailed} ${chats.engine?.hasLinkKey} ${describePhrases(chats.phrases)}"
 
     override fun onResume() {
         super.onResume()

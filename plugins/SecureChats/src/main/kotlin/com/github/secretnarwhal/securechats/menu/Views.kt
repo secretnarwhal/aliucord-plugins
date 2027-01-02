@@ -33,6 +33,7 @@ import com.lytefast.flexinput.R
 private const val GAP = 12
 private const val TOUCH_SIZE = 48
 private const val ROW_HEIGHT = 64
+private const val ENTRY_HEIGHT = 48
 private const val FACE_SIZE = 40
 private const val STATUS_ICON_SIZE = 16
 private const val SUMMARY_ICON_SIZE = 32
@@ -182,6 +183,8 @@ class Views(private val context: Context, private val parent: ViewGroup) {
 
     fun status(status: Status) = add(createStatus(status))
 
+    fun warning(text: String) = status(Status(text, Tone.WARNING))
+
     /** [isEmpty] is for a chat that isn't encrypted */
     fun summary(title: String, text: String, tone: Tone, isEmpty: Boolean) {
         val icon = if (isEmpty) ShieldIcon(getToneColor(tone), false) else getToneIcon(tone)
@@ -195,6 +198,39 @@ class Views(private val context: Context, private val parent: ViewGroup) {
             })
         }
     }
+
+    /** Opens something. The [details] are red if they say what is wrong */
+    fun entry(
+        text: String,
+        details: String?,
+        isWrong: Boolean = false,
+        onRemove: (() -> Unit)? = null,
+        onOpen: () -> Unit,
+    ) {
+        val texts = createColumn()
+        texts.addView(createText(text, R.i.UiKit_TextView_Semibold))
+        if (details != null) {
+            val view = createText(details, R.i.UiKit_TextView_Subtext)
+            if (isWrong) view.setTextColor(getToneColor(Tone.WARNING))
+            texts.addView(view)
+        }
+        val part = createLine()
+        part.minimumHeight = dp(ENTRY_HEIGHT)
+        part.addView(texts, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        part.setOnTap(R.b.selectableItemBackground, onOpen)
+        if (onRemove == null) part.addView(createArrow(), dp(STATUS_ICON_SIZE), dp(STATUS_ICON_SIZE))
+
+        val row = createLine()
+        row.addView(part, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        if (onRemove != null) {
+            // The icon lines up with the switches
+            val layout = LinearLayout.LayoutParams(dp(TOUCH_SIZE), dp(TOUCH_SIZE)).also { it.rightMargin = -dp(GAP) }
+            row.addView(createIconButton(R.e.ic_close_grey_24dp, "Remove “$text”", onRemove), layout)
+        }
+        add(row, 0)
+    }
+
+    private fun createArrow() = createIcon(getIcon(R.e.ic_chevron_right_grey_12dp), getColor(R.b.colorTextMuted))
 
     // People
 
@@ -259,10 +295,7 @@ class Views(private val context: Context, private val parent: ViewGroup) {
         person.contentDescription = "$name, ${status.text}"
         if (onOpen != null) {
             person.setOnTap(R.b.selectableItemBackground, onOpen)
-            if (button == null) {
-                val arrow = createIcon(getIcon(R.e.ic_chevron_right_grey_12dp), getColor(R.b.colorTextMuted))
-                person.addView(arrow, dp(STATUS_ICON_SIZE), dp(STATUS_ICON_SIZE))
-            }
+            if (button == null) person.addView(createArrow(), dp(STATUS_ICON_SIZE), dp(STATUS_ICON_SIZE))
         }
 
         val row = createLine()

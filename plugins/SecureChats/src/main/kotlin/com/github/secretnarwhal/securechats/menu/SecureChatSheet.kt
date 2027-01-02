@@ -19,7 +19,11 @@ class SecureChatSheet(private val chats: Chats, private val logger: Logger, priv
     }
     private val menu = when (val channel = findChannel(channelId)?.takeIf { isPrivate(it) }) {
         null -> null
-        else -> if (isGroup(channel)) GroupMenu(chats, channelId, logger, onChange) else DmMenu(chats, channelId, logger, onChange)
+        else -> if (isGroup(channel)) {
+            GroupMenu(chats, channelId, logger, ::showPhrases, onChange)
+        } else {
+            DmMenu(chats, channelId, logger, ::showPhrases, onChange)
+        }
     }
 
     override fun onViewCreated(view: View, bundle: Bundle?) {
@@ -48,6 +52,8 @@ class SecureChatSheet(private val chats: Chats, private val logger: Logger, priv
             else -> menu.show(views, engine)
         }
     }
+
+    private fun showPhrases() = openPhrases(chats, parentFragmentManager)
 
     private fun getLoadingText() = if (chats.hasFailed) {
         "Your keys couldn't be loaded, so nothing is sent in direct messages and groups. Restart Discord to try again."
