@@ -10,6 +10,7 @@ import com.github.secretnarwhal.securechats.protocol.DEFAULT_COVER
 import com.github.secretnarwhal.securechats.protocol.Engine
 import com.github.secretnarwhal.securechats.protocol.Event
 import com.github.secretnarwhal.securechats.protocol.MAX_TEXT_BYTES
+import com.github.secretnarwhal.securechats.protocol.PASSWORD_ONLY
 import com.github.secretnarwhal.securechats.protocol.PLAIN
 import com.github.secretnarwhal.securechats.protocol.Promise
 import com.github.secretnarwhal.securechats.protocol.RawMessage
@@ -19,6 +20,7 @@ import com.github.secretnarwhal.securechats.protocol.getLabel
 import com.github.secretnarwhal.securechats.protocol.getProblem
 import com.github.secretnarwhal.securechats.protocol.getSendKey
 import com.github.secretnarwhal.securechats.protocol.parse
+import java.util.Collections
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadPoolExecutor
@@ -28,6 +30,11 @@ private const val COVER = "cover"
 private const val MIN_ANDROID = Build.VERSION_CODES.M
 private const val USER_MESSAGE = 0
 private const val REPLY = 19
+
+/** How often it is checked whether somebody is logged in, when Discord sends something right after its start */
+private const val LOGIN_CHECKS = 10
+private const val LOGIN_DELAY_MS = 500L
+private const val MAX_APPROVED = 100
 
 /** What is shown in place of a message. Without a [text] it stays as it is */
 class Shown(val text: String?, val label: String)
@@ -39,9 +46,29 @@ class Chats(
     private val logger: Logger,
     private val passwords: Passwords,
 ) {
-    private inner class Loaded(val engine: Engine, val platform: DiscordPlatform, val files: KeyFiles, @Volatile var off: Set<Long>) {
-        val outbox = Outbox(engine, executor, passwords, { it in off }, { !isBroken }, { cover })
+    private inner class Loaded(
+        val engine: Engine,
+        val platform: DiscordPlatform,
+        val files: KeyFiles,
+        private val damaged: Set<Long>,
+        @Volatile var off: Set<Long>,
+    ) {
+        val outbox = Outbox(engine, executor, passwords, { it in off }, ::isDamaged, { !isBroken }, { cover })
+
+        /** Until there are new keys */
+        fun isDamaged(channelId: Long) = channelId in damaged && !engine.isSecure(channelId)
+
+        fun getSecure() = engine.getSecureChannels() + damaged.filter { isDamaged(it) }
     }
+
+    /** Messages that [prepare] encrypted with a password. Nothing else with a password may be sent in a secure chat */
+    private val approved: MutableSet<String> = Collections.newSetFromMap(
+        Collections.synchronizedMap(
+            object : LinkedHashMap<String, Boolean>() {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>) = size > MAX_APPROVED
+            },
+        ),
+    )
 
     private val executor = ScheduledThreadPoolExecutor(1, ThreadPoolExecutor.DiscardPolicy())
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
@@ -105,12 +132,12 @@ class Chats(
 
     private fun read(userId: Long): Loaded {
         if (Build.VERSION.SDK_INT < MIN_ANDROID) throw IllegalStateException("The keys can only be stored since Android 6")
-        val files = KeyFiles(context, userId)
+        val files = KeyFiles(context, userId, logger)
         val saved = files.load()
         val platform = DiscordPlatform(executor, files, ::onEvent) { logger.error("A secure chat failed", it) }
         val engine = Engine(platform, userId, saved.linkKey, saved.chats)
         engine.subscribe(::notifyListeners)
-        return Loaded(engine, platform, files, saved.off)
+        return Loaded(engine, platform, files, saved.damaged, saved.off)
     }
 
     @Synchronized
@@ -149,8 +176,9 @@ class Chats(
         hasFailed = false
     }
 
-    /** Discord's stores only have the account and its chats a moment after it connected */
+    /** Discord's stores only have the account and its chats a moment after it connected. Messages that are sent before wait for it */
     fun onConnected(delayMs: Long) {
+        current?.engine?.onReconnected()
         executor.schedule({ load().whenDone({ it.engine.onConnected() }, { }) }, delayMs, TimeUnit.MILLISECONDS)
     }
 
@@ -215,10 +243,12 @@ class Chats(
     /** Whether messages that are sent here are encrypted */
     fun isEncrypting(channelId: Long): Boolean {
         val current = current ?: return false
-        return current.engine.isSecure(channelId) && channelId !in current.off
+        return channelId !in current.off && (current.engine.isSecure(channelId) || current.isDamaged(channelId))
     }
 
-    fun getEncrypting(): List<Long>? = engine?.getSecureChannels()?.filter { isEncrypting(it) }
+    fun isDamaged(channelId: Long) = current?.isDamaged(channelId) == true
+
+    fun getEncrypting(): List<Long>? = current?.getSecure()?.filter { isEncrypting(it) }
 
     // Sending
 
@@ -232,20 +262,31 @@ class Chats(
         }
         if (!isEncrypting(channelId)) return null
         if (isBroken) return UNSUPPORTED
+        if (current.isDamaged(channelId)) return DAMAGED
         val dm = current.engine.getRecord(channelId)?.dm
         if (dm != null && getSendKey(dm) == SendKey.Blocked) return BLOCKED
         return if (getByteLength(text) > MAX_TEXT_BYTES) TOO_LONG else null
     }
 
     fun prepare(draft: Draft): Promise<Outgoing> {
-        current?.let { return it.outbox.prepare(draft) }
-        load()
-        return Promise<Outgoing>(executor).apply { reject(RefusedException(NO_KEYS)) }
+        val ready = current?.let { Promise<Loaded>(executor).apply { resolve(it) } } ?: waitForKeys(LOGIN_CHECKS)
+        return ready.then { it.outbox.prepare(draft) }.map {
+            if (it.key == null && passwords.decrypt(it.text) != null) approved.add(it.text)
+            it
+        }
     }
 
-    /** Whether this may leave the phone. Everything that is encrypted looks like a message of one of the plugins */
+    /** Discord sends what was left over right after its start, and deletes it if that fails */
+    private fun waitForKeys(checks: Int): Promise<Loaded> {
+        if (getMyId() != 0L || checks == 0) return load().recover { throw RefusedException(NO_KEYS, it) }
+        val later = Promise<Unit>(executor)
+        executor.schedule({ later.resolve(run { }) }, LOGIN_DELAY_MS, TimeUnit.MILLISECONDS)
+        return later.then { waitForKeys(checks - 1) }
+    }
+
+    /** Whether this may leave the phone */
     fun isSafe(channelId: Long, content: String?) =
-        content.isNullOrEmpty() || parse(content) != null || !isProtected(channelId) || passwords.decrypt(content) != null
+        content.isNullOrEmpty() || parse(content) != null || !isProtected(channelId) || content in approved
 
     /** Whether nothing may be sent here without encryption */
     fun isProtected(channelId: Long) = !isPublic(channelId) && (current == null || isEncrypting(channelId))
@@ -270,15 +311,15 @@ class Chats(
         return when (val result = engine.read(message.channelId, toRaw(message), time)) {
             is ReadResult.Text -> Shown(result.text, getLabel(result.epoch, result.time, result.isOutdated, result.isWrongTime, result.isCopy))
             is ReadResult.Failed -> Shown(null, getProblem(result.problem))
-            null -> if (isPlain(message) && engine.isUnexpectedlyPlain(message.channelId, time)) Shown(null, PLAIN) else null
+            null -> if (engine.isUnexpectedlyPlain(message.channelId, time)) getPlainLabel(message)?.let { Shown(null, it) } else null
         }
     }
 
-    private fun isPlain(message: Message): Boolean {
-        if (message.type != USER_MESSAGE && message.type != REPLY) return false
+    private fun getPlainLabel(message: Message): String? {
+        if (message.type != USER_MESSAGE && message.type != REPLY) return null
         val content = message.content.orEmpty()
-        if (content.isNotEmpty()) return passwords.decrypt(content) == null
+        if (content.isNotEmpty()) return if (passwords.decrypt(content) == null) PLAIN else PASSWORD_ONLY
         val attachments = message.attachments.orEmpty()
-        return attachments.isEmpty() || !attachments.all { isSealed(it) }
+        return if (attachments.isEmpty() || !attachments.all { isSealed(it) }) PLAIN else null
     }
 }

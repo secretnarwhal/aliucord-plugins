@@ -968,6 +968,14 @@ class Engine(
     )
 
     /** Call this after each connection, because messages could have been missed */
+    /** Something may have been missed. Until [onConnected], whatever is sent loads its chat first */
+    fun onReconnected() = inBackground(
+        promises.start {
+            for (runtime in runtimes.values) runtime.isSynced = false
+            done
+        },
+    )
+
     fun onConnected(): Promise<Unit> = promises.start {
         for (runtime in runtimes.values) {
             runtime.isSynced = false

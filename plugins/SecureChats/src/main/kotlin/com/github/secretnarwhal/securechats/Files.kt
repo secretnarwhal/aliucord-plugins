@@ -26,6 +26,7 @@ import com.github.secretnarwhal.securechats.protocol.FILE_HEADER_BYTES
 import com.github.secretnarwhal.securechats.protocol.FileContent
 import com.github.secretnarwhal.securechats.protocol.MessageKey
 import com.github.secretnarwhal.securechats.protocol.WRONG_TIME_MS
+import com.github.secretnarwhal.securechats.protocol.concat
 import com.github.secretnarwhal.securechats.protocol.getLabel
 import com.github.secretnarwhal.securechats.protocol.openFile
 import com.github.secretnarwhal.securechats.protocol.readFileHeader
@@ -39,6 +40,7 @@ import java.io.InputStream
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.regex.Pattern
 import kotlin.math.abs
 
@@ -51,7 +53,7 @@ private const val OLD_FILE = "Not sent: the files were encrypted with an older k
 private const val MAX_BYTES = 64 * 1024 * 1024
 
 /** Bigger files are only downloaded once they are tapped */
-private const val MAX_AUTOMATIC_BYTES = 25 * 1024 * 1024
+private const val MAX_AUTOMATIC_BYTES = 8 * 1024 * 1024
 private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
 private const val OVERHEAD_BYTES = 128 * 1024
 private const val BUFFER_BYTES = 64 * 1024
@@ -96,6 +98,9 @@ class Files(private val context: Context, private val chats: Chats, private val 
     private val failed = ConcurrentHashMap<Long, Long>()
     private val loading: MutableSet<Long> = Collections.synchronizedSet(HashSet<Long>())
 
+    /** One after the other, because a file needs several times its size in memory */
+    private val loader = Executors.newSingleThreadExecutor()
+
     fun start() = Utils.threadPool.execute {
         deleteOpened()
         // Discord may still have to send the others again
@@ -105,6 +110,7 @@ class Files(private val context: Context, private val chats: Chats, private val 
     }
 
     fun stop() {
+        loader.shutdownNow()
         opened.clear()
         messages.clear()
         failed.clear()
@@ -200,9 +206,9 @@ class Files(private val context: Context, private val chats: Chats, private val 
     private fun load(message: Message, attachment: MessageAttachment, onDone: (Boolean) -> Unit) {
         val id = attachment.id
         if (!loading.add(id)) return
-        Utils.threadPool.execute {
+        loader.execute {
             try {
-                val result = decrypt(message, attachment, download(message, attachment))
+                val result = download(message, attachment)?.let { decrypt(message, attachment, it) }
                 if (result == null) failed[id] = System.currentTimeMillis() else opened[id] = result
                 onDone(result != null)
             } catch (e: Throwable) {
@@ -216,21 +222,26 @@ class Files(private val context: Context, private val chats: Chats, private val 
         }
     }
 
-    private fun download(message: Message, attachment: MessageAttachment): ByteArray = try {
-        download(attachment.url)
+    /** Returns null if there is no key for it */
+    private fun download(message: Message, attachment: MessageAttachment): ByteArray? = try {
+        download(message, attachment.url)
     } catch (_: Http.HttpException) {
         // The links only work for a day
         val current = load(RestAPI.api.getChannelMessagesAround(message.channelId, 1, message.id)).find { it.o() == message.id }
         val url = current?.d().orEmpty().find { it.id == attachment.id }?.url ?: throw IOException("The file was deleted")
-        download(url)
+        download(message, url)
     }
 
-    private fun download(url: String): ByteArray {
+    private fun download(message: Message, url: String): ByteArray? {
         val uri = Uri.parse(url)
         if (uri.scheme != "https" || uri.host !in HOSTS) throw IOException("The file isn't on Discord's server")
         return Http.Request(url).setFollowRedirects(false).setRequestTimeout(TIMEOUT_MS).execute().use {
             it.assertOk()
-            it.stream().readUpTo(MAX_BYTES + OVERHEAD_BYTES)
+            val stream = it.stream()
+            val head = stream.readUpToHeader()
+            // Without the key the rest isn't needed
+            val found = chats.engine?.openFile(message.channelId, message.author?.id ?: 0, head, getTime(message))
+            if (found?.key == null) null else concat(head, stream.readUpTo(MAX_BYTES + OVERHEAD_BYTES))
         }
     }
 

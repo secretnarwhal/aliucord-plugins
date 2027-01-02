@@ -3,6 +3,8 @@ package com.github.secretnarwhal.securechats
 import com.aliucord.Logger
 import com.aliucord.Utils
 import com.aliucord.api.PatcherAPI
+import com.aliucord.patcher.Hook
+import com.aliucord.utils.ReflectUtils
 import com.aliucord.utils.RxUtils
 import com.aliucord.utils.RxUtils.subscribe
 import com.discord.api.activity.Activity
@@ -10,9 +12,11 @@ import com.discord.api.application.Application
 import com.discord.api.message.MessageReference
 import com.discord.api.message.activity.MessageActivity
 import com.discord.api.message.allowedmentions.MessageAllowedMentions
+import com.discord.models.message.Message
 import com.discord.models.user.User
 import com.discord.restapi.PayloadJSON
 import com.discord.restapi.RestAPIParams
+import com.discord.stores.Dispatcher
 import com.discord.stores.StoreMessages
 import com.discord.stores.StoreStream
 import com.discord.utilities.captcha.CaptchaHelper
@@ -55,6 +59,7 @@ class Sending(
         val guards = tryAll(::guardTexts, ::guardFiles, ::guardEdits)
         isReady = tryAll(::encryptMessages, ::encryptEdits)
         val hasInput = tryAll(::checkInput)
+        tryAll(::keepRefused)
         chats.isBroken = !guards || !isReady || !hasInput
     }
 
@@ -181,6 +186,42 @@ class Sending(
                 emitter.onError(error)
             })
         }, Emitter.BackpressureMode.k)
+    }
+
+    /** Discord deletes a failed message before it sends it again, so it has to be put back if it can't be sent */
+    private fun keepRefused() {
+        val method = StoreMessages::class.java.getDeclaredMethod(
+            "resendMessage",
+            Message::class.java,
+            Boolean::class.javaPrimitiveType!!,
+            CaptchaHelper.CaptchaPayload::class.java,
+        )
+        patcher.patch(
+            method,
+            Hook { param ->
+                @Suppress("UNCHECKED_CAST")
+                val sent = param.result as Observable<MessageResult>? ?: return@Hook
+                val store = param.thisObject as StoreMessages
+                val message = param.args[0] as Message
+                param.result = Observable.o<MessageResult>({ emitter ->
+                    sent.subscribe(
+                        RxUtils.createActionSubscriber({ emitter.onNext(it) }, { error ->
+                            if (error is RefusedException) putBack(store, message)
+                            emitter.onError(error)
+                        }, { emitter.onCompleted() }),
+                    )
+                }, Emitter.BackpressureMode.k)
+            },
+        )
+    }
+
+    private fun putBack(store: StoreMessages, message: Message) {
+        try {
+            val dispatcher = ReflectUtils.getField(store, "dispatcher") as Dispatcher
+            dispatcher.schedule { StoreMessages.`access$handleSendMessageFailure`(store, message) }
+        } catch (e: Throwable) {
+            logger.error("A message that wasn't sent couldn't be kept", e)
+        }
     }
 
     /** The files always have the same key as the text */

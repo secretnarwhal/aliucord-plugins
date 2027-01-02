@@ -25,7 +25,8 @@ Keys are stored encrypted with the Android Keystore. They are gone if Discord is
 
 - Names, times, reactions and stickers aren't encrypted.
 - Links in encrypted messages have no preview.
-- Notifications show the encrypted text, and have no reply button for secure chats.
+- **Don't reply from notifications.** They show the encrypted text. The reply button is removed for secure chats, but it can
+  come back when Android starts Discord without Aliucord, and then a reply is sent unencrypted.
 - Encrypted messages can't be found with the search.
 - Plugins that send messages with requests of their own can send unencrypted messages.
 

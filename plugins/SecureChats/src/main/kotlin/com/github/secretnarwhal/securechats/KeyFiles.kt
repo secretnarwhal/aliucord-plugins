@@ -3,6 +3,7 @@ package com.github.secretnarwhal.securechats
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import com.aliucord.Logger
 import com.github.secretnarwhal.securechats.protocol.ChatRecord
 import com.github.secretnarwhal.securechats.protocol.NONCE_BYTES
 import com.github.secretnarwhal.securechats.protocol.ProtocolException
@@ -16,7 +17,6 @@ import com.github.secretnarwhal.securechats.protocol.writeChat
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.security.GeneralSecurityException
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -29,32 +29,60 @@ private const val CHAT = ".chat"
 private const val LINK_KEY = "link"
 private const val OFF = "off"
 
-class SavedKeys(val chats: Map<Long, ChatRecord>, val linkKey: ByteArray?, val off: Set<Long>)
+/** What is left of a damaged file once the chat has a new one. Its chat has to stay known, so that nothing is sent unencrypted */
+private const val ASIDE = ".bad"
+
+/** [damaged] are chats whose keys can't be read anymore */
+class SavedKeys(val chats: Map<Long, ChatRecord>, val linkKey: ByteArray?, val off: Set<Long>, val damaged: Set<Long>)
 
 /**
  * The keys of an account, in files that only Discord can read and that aren't part of Android's backups.
  * They are encrypted with a key that never leaves the phone's Keystore.
  */
-class KeyFiles(context: Context, private val userId: Long) {
+class KeyFiles(context: Context, private val userId: Long, private val logger: Logger) {
     private val directory = File(context.noBackupFilesDir, "securechats/$userId")
 
-    /** Throws if anything can't be read, because nothing may be sent then */
+    /** Chats whose current file can't be read */
+    private val unreadable = HashSet<Long>()
+
+    /** Throws if the folder or the Keystore don't work, because nothing may be sent then. One damaged file only blocks its own chat */
+    @Synchronized
     fun load(): SavedKeys {
-        val chats = HashMap<Long, ChatRecord>()
-        var linkKey: ByteArray? = null
-        var off = emptySet<Long>()
         val names = if (directory.exists()) directory.list() ?: throw IOException("The folder can't be read") else emptyArray()
-        for (name in names) {
-            when {
-                name.endsWith(CHAT) -> chats[name.removeSuffix(CHAT).toLong()] = readChat(read(name))
-                name == LINK_KEY -> linkKey = read(name)
-                name == OFF -> off = readIds(read(name))
-            }
+        val key = if (names.isEmpty()) null else getKey()
+        fun <T> tryRead(name: String, label: String, parse: (ByteArray) -> T): T? = try {
+            if (name !in names || key == null) null else parse(read(name, label, key))
+        } catch (e: Exception) {
+            logger.error("$name is damaged", e)
+            null
         }
-        return SavedKeys(chats, linkKey, off)
+
+        val chats = HashMap<Long, ChatRecord>()
+        val damaged = HashSet<Long>()
+        unreadable.clear()
+        for (id in names.filter { it.endsWith(CHAT) || it.endsWith(ASIDE) }.mapNotNull { it.substringBefore('.').toLongOrNull() }.distinct()) {
+            val name = "$id$CHAT"
+            val chat = tryRead(name, name, ::readChat)
+            if (chat == null && name in names) unreadable += id
+            // Maybe the Keystore only failed for a moment when this was put aside
+            val older = if (chat?.isSecure == true) null else tryRead("$id$ASIDE", name, ::readChat)
+            val best = older ?: chat
+            if (best != null) chats[id] = best
+            if (older == null && (chat == null || "$id$ASIDE" in names)) damaged += id
+        }
+        return SavedKeys(chats, tryRead(LINK_KEY, LINK_KEY) { it }, tryRead(OFF, OFF, ::readIds).orEmpty(), damaged)
     }
 
-    fun saveChat(channelId: Long, chat: ChatRecord) = write("$channelId$CHAT", writeChat(chat))
+    @Synchronized
+    fun saveChat(channelId: Long, chat: ChatRecord) {
+        val name = "$channelId$CHAT"
+        if (channelId in unreadable) {
+            val aside = File(directory, "$channelId$ASIDE")
+            if (!aside.exists() && !File(directory, name).renameTo(aside)) throw IOException("The damaged file couldn't be moved")
+            unreadable -= channelId
+        }
+        write(name, writeChat(chat))
+    }
 
     fun saveLinkKey(linkKey: ByteArray) = write(LINK_KEY, linkKey)
 
@@ -65,13 +93,12 @@ class KeyFiles(context: Context, private val userId: Long) {
         return reader.list(reader.int(4)) { reader.id() }.toSet().also { reader.end() }
     }
 
-    private fun read(name: String): ByteArray {
+    private fun read(name: String, label: String, key: SecretKey): ByteArray {
         val bytes = File(directory, name).readBytes()
-        if (bytes.size < NONCE_BYTES + TAG_BYTES) throw ProtocolException("The file $name is broken")
-        val key = getKey() ?: throw GeneralSecurityException("The key of the saved chats is gone")
+        if (bytes.size < NONCE_BYTES + TAG_BYTES) throw ProtocolException("The file is too short")
         return cipher().run {
             init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, bytes, 0, NONCE_BYTES))
-            updateAAD(getLabel(name))
+            updateAAD(getLabel(label))
             doFinal(bytes, NONCE_BYTES, bytes.size - NONCE_BYTES)
         }
     }
