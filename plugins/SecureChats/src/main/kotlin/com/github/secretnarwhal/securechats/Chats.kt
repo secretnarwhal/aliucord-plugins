@@ -211,6 +211,9 @@ class Chats(
         it.engine.onShown(channelId, messages)
     }
 
+    /** The phrase that it was hidden in may have arrived without the message, and its sender repaired that */
+    fun onEdited(channelId: Long, message: RawMessage) = withLoaded { it.engine.onShown(channelId, listOf(message)) }
+
     fun onDeleted(channelId: Long, messageId: Long) = withLoaded { it.engine.onDeleted(channelId, messageId) }
 
     fun sync(channelId: Long) = withLoaded { it.engine.sync(channelId).whenDone({ }, { error -> logger.error("A chat couldn't be loaded", error) }) }

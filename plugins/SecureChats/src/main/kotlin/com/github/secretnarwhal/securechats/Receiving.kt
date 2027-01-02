@@ -21,6 +21,11 @@ class Receiving(private val chats: Chats, private val patcher: PatcherAPI, priva
         before("handleMessageCreate", ApiMessage::class.java) { param ->
             if (receive(param.args[0] as ApiMessage)) param.result = null
         }
+        before("handleMessageUpdate", ApiMessage::class.java) { param ->
+            val message = param.args[0] as ApiMessage
+            // Without these it is only about something like its previews
+            if (message.e() != null && !message.i().isNullOrEmpty() && isPrivate(message.g())) chats.onEdited(message.g(), toRaw(message))
+        }
         before("handleMessagesLoaded", StoreMessagesLoader.ChannelChunk::class.java) { param ->
             param.args[0] = filter(param.args[0] as StoreMessagesLoader.ChannelChunk)
         }

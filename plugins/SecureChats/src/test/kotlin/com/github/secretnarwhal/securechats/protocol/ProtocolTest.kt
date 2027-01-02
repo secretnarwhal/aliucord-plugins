@@ -230,22 +230,17 @@ class ProtocolTest {
     }
 
     @Test
-    fun `messages can be hidden behind a text`() {
-        val text = encryptText("secret", 5, key("key"), Place(dm, alice), createRandom("carrier"))
-        for (cover in listOf("Encrypted message", "", "\uD83D\uDC4B", "\u2764\uFE0F", "a".repeat(500), hide(text, "copied"))) {
-            val hidden = hide(text, cover)
-            assertEquals(text, reveal(hidden))
-            assertFalse(isHidden(hidden))
-            assertTrue(hidden.codePointCount(0, hidden.length) <= MAX_COVER + text.length)
+    fun `hidden messages of all plugins can be read`() {
+        val vectors = load("vectors.json")
+        assertEquals(5, vectors["hidden"].list().size)
+        for (vector in vectors["hidden"].list()) {
+            val message = vector.text("message")
+            val content = vector.text("content")
+            assertEquals(message, reveal(content))
+            assertEquals(vector.text("phrase"), getPhrase(content))
+            assertEquals(content, hide(message, vector.text("phrase"), Method.valueOf(vector.text("method").uppercase())))
         }
-        assertTrue(hide(text, " ").startsWith(DEFAULT_COVER))
-        assertEquals("normal", reveal("normal"))
-        // Too long for the cover
-        val long = encryptText("a".repeat(1400), 5, key("key"), Place(dm, alice), createRandom("carrier"))
-        assertEquals(long, hide(long, "cover"))
-        val request = createRequest(Wanted.REPLY, ByteArray(8))
-        assertTrue(isHidden(request))
-        assertFalse(isHidden(hide(request, "cover")))
+        assertEquals(vectors["texts"].list()[0].text("message"), reveal(vectors.text("hiddenInSelectors")))
     }
 
     @Test

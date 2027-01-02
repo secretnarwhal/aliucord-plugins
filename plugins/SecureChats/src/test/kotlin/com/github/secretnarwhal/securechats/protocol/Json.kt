@@ -56,10 +56,9 @@ class Json(private val value: Any?) {
         private fun string(): String {
             expect('"')
             val end = text.indexOf('"', i)
-            return text.substring(i, end).also {
-                check('\\' !in it) { "Escapes aren't supported" }
-                i = end + 1
-            }
+            val parts = text.substring(i, end).split("\\u")
+            i = end + 1
+            return parts[0] + parts.drop(1).joinToString("") { it.take(4).toInt(16).toChar() + it.drop(4) }
         }
 
         private fun word(): Any? {

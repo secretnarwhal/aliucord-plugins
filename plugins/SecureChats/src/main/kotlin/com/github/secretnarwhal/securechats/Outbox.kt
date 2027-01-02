@@ -12,6 +12,7 @@ import com.github.secretnarwhal.securechats.protocol.ReadResult
 import com.github.secretnarwhal.securechats.protocol.SendKey
 import com.github.secretnarwhal.securechats.protocol.describeGroup
 import com.github.secretnarwhal.securechats.protocol.parse
+import com.github.secretnarwhal.securechats.protocol.reveal
 import java.util.concurrent.Executor
 
 const val UNSUPPORTED = "Not sent: SecureChats doesn't work with this version of Discord. Turn off encryption to send"
@@ -107,7 +108,8 @@ class Outbox(
             val text = sealed?.text ?: passwords.decrypt(draft.text) ?: draft.text
             if (getByteLength(text) > MAX_TEXT_BYTES) throw RefusedException(TOO_LONG)
             val isReady = text.isEmpty() || sealed?.keyId == result.key.keyId
-            val encrypted = if (isReady) draft.text else engine.encrypt(draft.channelId, text, result.key, draft.editedId)
+            // The phrase that it was hidden in stays out, because nobody compares here what Discord makes of it
+            val encrypted = if (isReady) reveal(draft.text) else engine.encrypt(draft.channelId, text, result.key, draft.editedId)
             Outgoing(encrypted, result.key)
         }
         SendKey.None -> if (wasEncrypted) throw RefusedException(NO_KEYS) else withPassword(draft)

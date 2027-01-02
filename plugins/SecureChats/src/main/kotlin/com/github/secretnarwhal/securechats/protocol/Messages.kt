@@ -55,7 +55,7 @@ fun parse(content: String): Parsed? {
 
 /**
  * Everything that isn't a text is hidden in the chat, also types that don't exist yet.
- * Except with a cover, because others would see that text without the plugin and the user wouldn't
+ * Except in a phrase, because others would see that text without the plugin and the user wouldn't
  */
 fun isHidden(content: String): Boolean {
     val message = parse(content)

@@ -7,6 +7,7 @@ import com.github.secretnarwhal.securechats.protocol.FakeDiscord
 import com.github.secretnarwhal.securechats.protocol.GROUP
 import com.github.secretnarwhal.securechats.protocol.KotlinDevice
 import com.github.secretnarwhal.securechats.protocol.MAX_TEXT_BYTES
+import com.github.secretnarwhal.securechats.protocol.Method
 import com.github.secretnarwhal.securechats.protocol.Promise
 import com.github.secretnarwhal.securechats.protocol.RawMessage
 import com.github.secretnarwhal.securechats.protocol.ReadResult
@@ -15,11 +16,15 @@ import com.github.secretnarwhal.securechats.protocol.askToJoin
 import com.github.secretnarwhal.securechats.protocol.connect
 import com.github.secretnarwhal.securechats.protocol.current
 import com.github.secretnarwhal.securechats.protocol.forgeKey
+import com.github.secretnarwhal.securechats.protocol.hide
+import com.github.secretnarwhal.securechats.protocol.hideInSelectors
+import com.github.secretnarwhal.securechats.protocol.isHidden
 import com.github.secretnarwhal.securechats.protocol.letIn
 import com.github.secretnarwhal.securechats.protocol.replace
 import com.github.secretnarwhal.securechats.protocol.startGroup
 import com.github.secretnarwhal.securechats.protocol.view
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -137,6 +142,30 @@ class OutboxTest {
 
         val edit = outbox.prepareNow(again.text, editedId = 5)
         assertEquals("one", bob.read(dm, RawMessage(5, ALICE, edit.text), discord.now))
+    }
+
+    @Test
+    fun `messages that are hidden in a phrase count as encrypted`() {
+        discord.connect(alice, bob)
+        val outbox = createOutbox(alice)
+        val text = outbox.prepareNow("one").text
+        for (hidden in Method.values().map { hide(text, "Encrypted message", it)!! } + hideInSelectors(text, "x")) {
+            assertTrue(isSecureText(hidden))
+            assertFalse(isHidden(hidden))
+            assertEquals("one", bob.read(dm, RawMessage(1, ALICE, hidden), discord.now))
+            // Nobody compares what arrived here, so the phrase stays out
+            assertEquals(text, outbox.prepareNow(hidden).text)
+
+            val edit = outbox.prepareNow("two", editedId = 5, wasEncrypted = isSecureText(hidden))
+            assertEquals("two", bob.read(dm, RawMessage(5, ALICE, edit.text, isEdited = true), discord.now))
+            isOff = true
+            assertEquals(text, outbox.prepareNow(hidden).text)
+            isOff = false
+        }
+        // Without the keys it isn't sent as if it was a normal text
+        val stranger = Outbox(discord.addDevice(CAROL).engine, discord, FakePasswords(true), { true }, { false }, { true })
+        val hidden = hide(text, "Encrypted message", Method.DENSE)!!
+        assertEquals(NO_KEYS, refuse { stranger.prepareNow(hidden) })
     }
 
     @Test

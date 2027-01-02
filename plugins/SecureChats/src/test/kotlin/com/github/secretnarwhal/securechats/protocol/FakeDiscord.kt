@@ -323,6 +323,8 @@ class KotlinDevice(val discord: FakeDiscord, override val userId: Long, name: St
 
     override fun onDeleted(channelId: Long, messageId: Long) = engine.onDeleted(channelId, messageId)
 
+    private fun hideOrNot(text: String) = hide(text, "\uD83D\uDC4B", Method.DENSE) ?: text
+
     override fun start(channelId: Long) {
         engine.start(channelId)
     }
@@ -340,7 +342,7 @@ class KotlinDevice(val discord: FakeDiscord, override val userId: Long, name: St
                 sent = when (key) {
                     is SendKey.Key -> {
                         val allowedIds = engine.getRecord(channelId)?.group?.current?.takeIf { it.keyId == key.key.keyId }?.allowedIds
-                        Sent(hide(engine.encrypt(channelId, text, key.key, editedId), "\uD83D\uDC4B"), "", allowedIds)
+                        Sent(hideOrNot(engine.encrypt(channelId, text, key.key, editedId)), "", allowedIds)
                     }
                     SendKey.None -> Sent(null, PLAIN_RESULT)
                     else -> Sent(null, PROBLEMS.getValue(key))

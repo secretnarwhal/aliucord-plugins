@@ -493,6 +493,28 @@ class EngineTest {
     }
 
     @Test
+    fun `a message that was repaired can be read`() {
+        val alice = discord.addDevice(ALICE)
+        val bob = discord.addDevice(BOB)
+        discord.connect(alice, bob)
+        val key = alice.getSession(dm)!!
+        // Discord removed what was hidden in it
+        val message = discord.send(dm, ALICE, "Encrypted message")
+        val text = alice.engine.encrypt(dm, "hello", key)
+        assertNull(bob.engine.read(dm, message, discord.now))
+        discord.pass(3000)
+
+        val repaired = message.copy(text = text, isEdited = true)
+        val late = discord.addDevice(BOB, "late")
+        for (device in listOf(bob, late)) device.onShown(dm, listOf(repaired))
+        discord.pass()
+        assertEquals("hello", bob.read(dm, repaired, discord.now))
+        // It knows from this message that there is a key
+        assertTrue(late.isSecure(dm))
+        assertEquals(emptyList<Throwable>(), alice.errors + bob.errors)
+    }
+
+    @Test
     fun `messages that somebody repeats or moves are marked`() {
         val alice = discord.addDevice(ALICE)
         val bob = discord.addDevice(BOB)
